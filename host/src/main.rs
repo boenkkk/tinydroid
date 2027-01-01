@@ -230,7 +230,7 @@ const HELP_BODY: &str = "  --app FILE       install an APK for this run (repeata
   --screenshot FILE.png  save the screen as a picture and close
   --version        show which version this is
   --check [FILE]   try out whether everything works on this computer; what comes out is a text";
-struct Opt { /* a window of X11 (unix/screen.rs) */ screen: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { /* a window of X11 (unix/screen.rs) */ screen: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, #[cfg(target_os = "macos")] serve_listener: Option<std::net::TcpListener>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// A number behind an option, or the program ends saying which option wanted one: a typo is no panic
 fn num<T: std::str::FromStr>(o: &str, v: &str) -> T { match v.parse() { Ok(n) => n, Err(_) => { eprintln!("{o} wants a number, not {v:?}\n{FIRST}{SERVE_HELP}{HELP_BODY}"); std::process::exit(2); } } }
 /// The kinds of --trace, by name
@@ -244,7 +244,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { screen: false, link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { screen: false, link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, #[cfg(target_os = "macos")] serve_listener: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -351,9 +351,10 @@ fn main() {
         if o.serve.is_none() && raw.is_empty() && !o.program && !a.iter().any(|x| x == "--script") {
             if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
                 let port = l.local_addr().map_or(0, |a| a.port());
-                drop(l);
                 if port > 0 {
+                    // Keep the listener bound so the helper cannot connect before the server exists.
                     o.serve = Some(port);
+                    o.serve_listener = Some(l);
                     if let Err(e) = os::window_mac::spawn(port) { eprintln!("{e}"); }
                 }
             }
@@ -489,7 +490,16 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     let t0 = std::time::Instant::now() - std::time::Duration::from_secs_f64(o.age);
     let sound = std::rc::Rc::new(std::cell::RefCell::new(Sound::default()));
     let page = match o.serve {
-        Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => { println!("http://localhost:{p}/"); serve::Serve::new(p)? } }),
+        Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) {
+            Some(w) => w,
+            None => {
+                println!("http://localhost:{p}/");
+                #[cfg(target_os = "macos")]
+                if let Some(l) = o.serve_listener.take() { serve::Serve::bound(l)? } else { serve::Serve::new(p)? }
+                #[cfg(not(target_os = "macos"))]
+                serve::Serve::new(p)?
+            }
+        }),
         #[cfg(target_os = "macos")]
         None => o.fds.as_deref().and_then(serve::Serve::resume),
         #[cfg(not(target_os = "macos"))]

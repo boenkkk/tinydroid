@@ -152,7 +152,8 @@ pub fn take(data: &str, path: &str) -> Option<(String, bool)> {
     g.done()
 }
 impl Serve {
-    pub fn new(port: u16) -> Result<Serve, String> { let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))?; let _ = l.set_nonblocking(true); Ok(Serve { l, c: None, data: String::new(), open: None, size: (0, 0), net_toggle: false }) }
+    pub fn new(port: u16) -> Result<Serve, String> { let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))?; Self::bound(l) }
+    pub fn bound(l: TcpListener) -> Result<Serve, String> { let _ = l.set_nonblocking(true); Ok(Serve { l, c: None, data: String::new(), open: None, size: (0, 0), net_toggle: false }) }
     pub fn resume(s: &str) -> Option<Serve> { let v: Vec<&str> = s.split(',').collect(); unsafe { let l: TcpListener = back(v.first()?)?; let _ = l.set_nonblocking(true); crate::os::sock::alone(raw(&l)); Some(Serve { data: String::new(), open: None, size: (0, 0), net_toggle: false, l, c: v.get(1).and_then(|f| back(f)).map(|f| { crate::os::sock::alone(raw(&f)); let mut c = Client::new(f, true); c.sound = v.get(2) == Some(&"1"); c }) }) } }
     /// The page is gone, or another one takes its place: nobody says any more that a key comes up there.
     fn part(&mut self, m: &mut Machine) { for k in self.c.take().map_or(vec![], |c| c.held) { m.key(1, k, 0); } }

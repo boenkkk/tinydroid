@@ -53,8 +53,13 @@ final class Screen: NSView, NSWindowDelegate {
             switch result {
             case .failure(let e):
                 NSLog("%@",e.localizedDescription)
-                self.window?.title = "Tinydroid · Disconnected, ⌘R connects again"
+                self.window?.title = "Tinydroid · Connecting…"
                 self.socket = nil
+                // The host may still be binding its listener when we first connect.
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.5) {
+                    guard self.window != nil else { return }
+                    self.connect()
+                }
                 return
             case .success(.data(let d)):
                 if self.frameData(d) { self.needsDisplay = true; self.send("ok") }
