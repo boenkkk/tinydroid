@@ -156,7 +156,7 @@ pub fn cpu(on: bool, path: &str, java: &dyn Fn(u64) -> Option<String>) {
             #[cfg(not(target_os = "macos"))]
             {
                 let me = libc::pthread_self();
-                let c = { let mut c: c_ulong = 0; libc::pthread_getcpuclockid(me, &mut c); c };
+                let c = { let mut c: libc::clockid_t = 0; libc::pthread_getcpuclockid(me, &mut c); c };
                 std::thread::spawn(move || { let (mut was, mut first) = (0, 0); while TICKS.load(Ordering::Relaxed) {
                     libc::usleep(250);
                     let mut t: libc::timespec = std::mem::zeroed();
