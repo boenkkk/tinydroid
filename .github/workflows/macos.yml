@@ -1,4 +1,4 @@
-# Build macOS arm64 binary (downloadable artifact). No local build.
+# Build macOS arm64 package (downloadable artifact). No local build.
 name: macos
 on:
   workflow_dispatch:
@@ -14,7 +14,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update -q && sudo apt-get install -yq clang lld openjdk-17-jdk-headless e2fsprogs zip
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: android
+        with:
+          path: |
+            image
+            ~/tinydroid-tools
+          key: android-${{ hashFiles('tools/mkimage.py', 'tools/dev/sysroot.py', 'tools/dev/setup.sh', 'tools/dev/fdroid.sh', 'tools/start.used') }}
+      - if: steps.android.outputs.cache-hit != 'true'
+        run: bash tools/dev/setup.sh -y && bash tools/dev/fdroid.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: macos-image-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: macos-image-${{ hashFiles('Cargo.lock') }}-
+      - run: bash tools/dev/java.sh
+      - run: cargo build --profile quick -p tinydroid
+      - name: Prepare image
+        run: |
+          set -euo pipefail
+          mkdir -p pkg/image pkg/storage/data/app
+          cp -a image/. pkg/image/
+          cp target/tinydroid.dex pkg/image/system/framework/
+          cp target/home.apk pkg/image/system/app/
+          mkdir -p pkg/image/apex/com.android.i18n/etc/icu
+          cp java/icu/translit66l.dat pkg/image/apex/com.android.i18n/etc/icu/
+          python3 -B tools/words.py pkg/image
+          python3 tools/arrange.py pkg/image
+          # Generate classes/facts index using linux quick binary (same as dist.sh)
+          target/quick/tinydroid --sys pkg/image --data /tmp/td-storage --no-adb --script "wait 12000" > /dev/null 2>&1 || true
+          for x in classes facts; do
+            rm -f pkg/image/system/framework/$x-*.idx
+            F=$(ls -S /tmp/td-storage/data/cache/$x-*.idx 2>/dev/null | head -1 || true)
+            [ -n "$F" ] && mv "$F" pkg/image/system/framework/
+          done
+          mkdir -p pkg/image/system/etc/apps
+          mv /tmp/td-storage/data/system/apps/system-app-home.apk.txt /tmp/td-storage/data/system/apps/system-app-home.apk.png pkg/image/system/etc/apps/ 2>/dev/null || true
+          tar -C pkg -cf image.tar image storage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-image
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 1
+
   macos-arm64:
+    needs: image
     runs-on: macos-latest
     timeout-minutes: 30
     env:
@@ -32,6 +85,11 @@ jobs:
       - name: Build TinyDroidWindow helper
         run: swiftc tools/TinyDroidWindow.swift -o target/release/TinyDroidWindow
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-image
+          path: .
+
       - name: Package
         run: |
           set -euo pipefail
@@ -39,8 +97,10 @@ jobs:
           NAME=tinydroid-v${V}-macos-arm64
           D="out/$NAME"
           mkdir -p "$D"
+          tar -xf image.tar -C "$D"
           cp target/release/tinydroid "$D/"
           cp target/release/TinyDroidWindow "$D/"
+          cp README.md "$D/" 2>/dev/null || true
           cp LICENSE "$D/LICENSE.txt"
           cp NOTICE "$D/NOTICE.txt"
           (cd out && tar -czf "$NAME.tar.gz" "$NAME")
