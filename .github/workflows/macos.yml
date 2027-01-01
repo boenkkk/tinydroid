@@ -95,16 +95,59 @@ jobs:
           set -euo pipefail
           V=$(sed -n 's/^version = "\(.*\)"/\1/p' host/Cargo.toml | head -1)
           NAME=tinydroid-v${V}-macos-arm64
-          D="out/$NAME"
-          mkdir -p "$D"
-          tar -xf image.tar -C "$D"
-          cp target/release/tinydroid "$D/"
-          cp target/release/TinyDroidWindow "$D/"
-          cp README.md "$D/" 2>/dev/null || true
-          cp LICENSE "$D/LICENSE.txt"
-          cp NOTICE "$D/NOTICE.txt"
-          (cd out && tar -czf "$NAME.tar.gz" "$NAME")
-          shasum -a 256 "out/$NAME.tar.gz" | tee "out/$NAME.sha256"
+          APP="out/Tinydroid.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+          # Binaries
+          cp target/release/tinydroid "$APP/Contents/MacOS/tinydroid"
+          cp target/release/TinyDroidWindow "$APP/Contents/MacOS/TinyDroidWindow"
+
+          # Launcher: keep data writable outside .app bundle
+          cat > "$APP/Contents/MacOS/launch" <<'LAUNCH'
+          #!/bin/bash
+          set -e
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          DATA="$HOME/Library/Application Support/Tinydroid"
+          mkdir -p "$DATA"
+          exec "$DIR/tinydroid" --sys "$DIR/../Resources/image" --data "$DATA/storage" "$@"
+          LAUNCH
+          chmod +x "$APP/Contents/MacOS/launch" "$APP/Contents/MacOS/tinydroid" "$APP/Contents/MacOS/TinyDroidWindow"
+
+          # Image + storage template
+          tar -xf image.tar -C out
+          cp -a out/image "$APP/Contents/Resources/image"
+          # keep empty storage dir in Resources only as fallback reference; real data goes to Application Support
+          mkdir -p "$APP/Contents/Resources/storage/data/app"
+
+          # Info.plist
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Tinydroid</string>
+            <key>CFBundleDisplayName</key><string>Tinydroid</string>
+            <key>CFBundleIdentifier</key><string>id.biome.tinydroid</string>
+            <key>CFBundleVersion</key><string>${V}</string>
+            <key>CFBundleShortVersionString</key><string>${V}</string>
+            <key>CFBundleExecutable</key><string>launch</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+
+          cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+          cp NOTICE "$APP/Contents/Resources/NOTICE.txt"
+
+          # Ad-hoc sign (no Apple Developer ID). Users may need: right-click > Open or xattr -cr.
+          codesign --force --sign - "$APP/Contents/MacOS/tinydroid"
+          codesign --force --sign - "$APP/Contents/MacOS/TinyDroidWindow"
+          codesign --force --sign - "$APP/Contents/MacOS/launch"
+          codesign --force --sign - "$APP"
+
+          # DMG
+          hdiutil create -volname Tinydroid -srcfolder "$APP" -ov -format UDZO "out/${NAME}.dmg"
+          shasum -a 256 "out/${NAME}.dmg" | tee "out/${NAME}.dmg.sha256"
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 
       - name: Upload artifact
@@ -112,12 +155,12 @@ jobs:
         with:
           name: ${{ env.NAME }}
           path: |
-            out/*.tar.gz
-            out/*.sha256
+            out/*.dmg
+            out/*.dmg.sha256
           if-no-files-found: error
           retention-days: 30
 
       # Optional: attach to an existing draft/release when run on a tag (v*)
       - name: Upload to release (tag only)
         if: github.ref_type == 'tag'
-        run: gh release upload "${GITHUB_REF_NAME}" out/*.tar.gz out/*.sha256 --clobber
+        run: gh release upload "${GITHUB_REF_NAME}" out/*.dmg out/*.dmg.sha256 --clobber
