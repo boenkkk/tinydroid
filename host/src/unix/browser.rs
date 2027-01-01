@@ -27,7 +27,10 @@ impl Proc {
     pub fn start(exe: &str, args: &[String]) -> Result<Proc, String> {
         use std::os::unix::process::CommandExt;
         let (mut a, mut b) = ([0; 2], [0; 2]);
-        unsafe { if libc::pipe2(a.as_mut_ptr(), libc::O_CLOEXEC) != 0 || libc::pipe2(b.as_mut_ptr(), libc::O_CLOEXEC) != 0 { return Err(std::io::Error::last_os_error().to_string()); } }
+        unsafe {
+            if libc::pipe(a.as_mut_ptr()) != 0 || libc::pipe(b.as_mut_ptr()) != 0 { return Err(std::io::Error::last_os_error().to_string()); }
+            for f in [a[0], a[1], b[0], b[1]] { libc::fcntl(f, libc::F_SETFD, libc::FD_CLOEXEC); }
+        }
         let mut c = Command::new(exe);
         c.args(args).stdin(Stdio::null()).stdout(Stdio::null());
         if std::env::var("TINYDROID_WEB_LOG").is_err() { c.stderr(Stdio::null()); }
