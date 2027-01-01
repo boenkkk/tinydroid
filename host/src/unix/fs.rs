@@ -199,7 +199,7 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
         let mut p = a;
         while p < m.end {
             let n = ((m.end - p) / 4096).min(4096);
-            if unsafe { libc::mincore(p as *mut libc::c_void, n * 4096, inc.as_mut_ptr() as *mut libc::c_char) } != 0 { break; }
+            if unsafe { libc::mincore(p as *mut libc::c_void, n * 4096, inc.as_mut_ptr().cast()) } != 0 { break; }
             let mut run = 0;
             for i in 0..=n {
                 let zero = i < n && inc[i] & 1 != 0 && unsafe { std::slice::from_raw_parts((p + i * 4096) as *const u128, 256) }.iter().all(|v| *v == 0);
@@ -811,10 +811,10 @@ impl Fs for HostFs {
     fn squeeze(&mut self, most: u64) -> u64 { crate::cold::squeeze(most) }
     fn cool(&mut self, now: u64, round: u64, java: usize, rest: bool, most: u64) { if round == 0 { crate::cold::relax() } else if round == u64::MAX { crate::cold::frames() } else { crate::cold::step(now, round, java, rest, most) } }
     #[cfg(target_os = "linux")]
-    fn mapped(&mut self, a: u64, n: usize) -> bool { let s = a & !4095; let e = (a + n as u64 + 4095) & !4095; let mut v = vec![0u8; ((e - s) / 4096) as usize]; unsafe { libc::mincore(s as *mut libc::c_void, (e - s) as usize, v.as_mut_ptr() as *mut libc::c_char) == 0 } }
+    fn mapped(&mut self, a: u64, n: usize) -> bool { let s = a & !4095; let e = (a + n as u64 + 4095) & !4095; let mut v = vec![0u8; ((e - s) / 4096) as usize]; unsafe { libc::mincore(s as *mut libc::c_void, (e - s) as usize, v.as_mut_ptr().cast()) == 0 } }
     /// macOS: `mincore` knows whole pages of this computer only.
     #[cfg(target_os = "macos")]
-    fn mapped(&mut self, a: u64, n: usize) -> bool { let w = (a as usize) & !16383; let z = up16(a as usize + n); let mut v = vec![0u8; (z - w) / 16384]; unsafe { libc::mincore(w as *mut libc::c_void, z - w, v.as_mut_ptr() as *mut libc::c_char) == 0 } }
+    fn mapped(&mut self, a: u64, n: usize) -> bool { let w = (a as usize) & !16383; let z = up16(a as usize + n); let mut v = vec![0u8; (z - w) / 16384]; unsafe { libc::mincore(w as *mut libc::c_void, z - w, v.as_mut_ptr().cast()) == 0 } }
     fn space(&self) -> (u64, u64) {
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         if CString::new(self.data.as_str()).map_or(true, |p| unsafe { libc::statvfs(p.as_ptr(), &mut s) } != 0) { return (6 << 30, 16 << 30); }
