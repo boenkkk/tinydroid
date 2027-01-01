@@ -1,9 +1,12 @@
 //! The macOS native window: a Swift helper (tools/TinyDroidWindow.swift) that shows the front in an NSWindow.
 pub fn spawn(port: u16) -> Result<std::process::Child, String> {
-    let src = match std::env::var("TINYDROID_WINDOW_SRC") { Ok(s) if !s.is_empty() => s, _ => find_src().ok_or("tools/TinyDroidWindow.swift: not found")? };
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or("cannot find the program")?;
     let bin = exe.join("TinyDroidWindow");
     if !bin.exists() {
+        let src = match std::env::var("TINYDROID_WINDOW_SRC") {
+            Ok(s) if !s.is_empty() => s,
+            _ => find_src().ok_or("tools/TinyDroidWindow.swift: not found (place TinyDroidWindow next to tinydroid, or set TINYDROID_WINDOW_SRC)")?,
+        };
         let st = std::process::Command::new("swiftc").arg(&src).arg("-o").arg(&bin).status().map_err(|e| format!("swiftc: {e}"))?;
         if !st.success() { return Err(format!("swiftc failed for {src}")); }
     }
