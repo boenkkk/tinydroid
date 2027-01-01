@@ -1,0 +1,63 @@
+# Build macOS arm64 binary (downloadable artifact). No local build.
+name: macos
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '*.md']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64:
+    runs-on: macos-14
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+
+      - name: Build tinydroid (release)
+        run: cargo build --release -p tinydroid
+
+      - name: Build TinyDroidWindow helper
+        run: swiftc tools/TinyDroidWindow.swift -o target/release/TinyDroidWindow
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' host/Cargo.toml | head -1)
+          NAME=tinydroid-v${V}-macos-arm64
+          D="out/$NAME"
+          mkdir -p "$D"
+          cp target/release/tinydroid "$D/"
+          cp target/release/TinyDroidWindow "$D/"
+          cp LICENSE "$D/LICENSE.txt"
+          cp NOTICE "$D/NOTICE.txt"
+          (cd out && tar -czf "$NAME.tar.gz" "$NAME")
+          shasum -a 256 "out/$NAME.tar.gz" | tee "out/$NAME.sha256"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            out/*.tar.gz
+            out/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      # Optional: attach to an existing draft/release when run on a tag (v*)
+      - name: Upload to release (tag only)
+        if: github.ref_type == 'tag'
+        run: gh release upload "${GITHUB_REF_NAME}" out/*.tar.gz out/*.sha256 --clobber
