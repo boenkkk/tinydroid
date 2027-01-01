@@ -68,7 +68,7 @@ jobs:
 
   macos-arm64:
     needs: image
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
