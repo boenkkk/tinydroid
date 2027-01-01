@@ -50,7 +50,7 @@ pub trait Front {
     fn wants_net(&mut self) -> bool { false }
 }
 /// `data`: the storage folder, for files that are dropped on the page. `open`: an app that came that way.
-pub struct Serve { l: TcpListener, c: Option<Client>, pub data: String, pub open: Option<String>, pub size: (i32, i32), pub net_toggle: bool }
+pub struct Serve { l: TcpListener, c: Option<Client>, pub data: String, pub open: Option<String>, pub size: (i32, i32), pub net_toggle: bool, internal: bool, quit: bool }
 /// A file on its way in: what is there so far, where it goes, and how many bytes are missing
 struct Gift { f: std::fs::File, part: String, dir: String, name: String, left: u64 }
 /// `busy`: so many parts of the picture are on their way to the window; `new`: it has not got any yet; `held`: the keys that are down there;
@@ -153,8 +153,10 @@ pub fn take(data: &str, path: &str) -> Option<(String, bool)> {
 }
 impl Serve {
     pub fn new(port: u16) -> Result<Serve, String> { let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))?; Self::bound(l) }
-    pub fn bound(l: TcpListener) -> Result<Serve, String> { let _ = l.set_nonblocking(true); Ok(Serve { l, c: None, data: String::new(), open: None, size: (0, 0), net_toggle: false }) }
-    pub fn resume(s: &str) -> Option<Serve> { let v: Vec<&str> = s.split(',').collect(); unsafe { let l: TcpListener = back(v.first()?)?; let _ = l.set_nonblocking(true); crate::os::sock::alone(raw(&l)); Some(Serve { data: String::new(), open: None, size: (0, 0), net_toggle: false, l, c: v.get(1).and_then(|f| back(f)).map(|f| { crate::os::sock::alone(raw(&f)); let mut c = Client::new(f, true); c.sound = v.get(2) == Some(&"1"); c }) }) } }
+    pub fn bound(l: TcpListener) -> Result<Serve, String> { let _ = l.set_nonblocking(true); Ok(Serve { l, c: None, data: String::new(), open: None, size: (0, 0), net_toggle: false, internal: false, quit: false }) }
+    /// The single native window owns this device: when it goes, so does the host.
+    pub fn internal(mut self) -> Self { self.internal = true; self }
+    pub fn resume(s: &str) -> Option<Serve> { let v: Vec<&str> = s.split(',').collect(); unsafe { let l: TcpListener = back(v.first()?)?; let _ = l.set_nonblocking(true); crate::os::sock::alone(raw(&l)); Some(Serve { data: String::new(), open: None, size: (0, 0), net_toggle: false, internal: false, quit: false, l, c: v.get(1).and_then(|f| back(f)).map(|f| { crate::os::sock::alone(raw(&f)); let mut c = Client::new(f, true); c.sound = v.get(2) == Some(&"1"); c }) }) } }
     /// The page is gone, or another one takes its place: nobody says any more that a key comes up there.
     fn part(&mut self, m: &mut Machine) { for k in self.c.take().map_or(vec![], |c| c.held) { m.key(1, k, 0); } }
 }
@@ -178,6 +180,7 @@ impl Front for Serve {
     fn hear(&mut self, pcm: &[i16]) {
         if let Some(c) = &mut self.c { if c.out.len() < 400_000 { let mut o = vec![0u8; 4]; o.extend(pcm.iter().flat_map(|v| v.to_le_bytes())); c.send(2, &o); c.flow(); } }
     }
+    fn closing(&mut self) -> bool { std::mem::take(&mut self.quit) }
     /// Input in, pixels out.
     fn pump(&mut self, m: &mut Machine) {
         while crate::os::sock::knock(raw(&self.l)) {
@@ -193,6 +196,7 @@ impl Front for Serve {
         let mut ok = c.flow();
         while let Some((op, d)) = c.next() {
             if op == 8 { ok = false; break; }
+            if op == 9 { c.send(10, &d); continue; }
             if op == 2 {
                 // a piece of a file; the page sends the next one when this one is written
                 if let Some(g) = &mut c.gift { if d.len() as u64 <= g.left && g.f.write_all(&d).is_ok() { g.left -= d.len() as u64; } }
@@ -205,7 +209,7 @@ impl Front for Serve {
             match (w[0], v.len()) {
                 ("file", _) => { let (n, name) = w.get(1).and_then(|x| x.split_once(' ')).unwrap_or(("", "")); c.gift = n.parse().ok().and_then(|n| Gift::new(&self.data, n, name)); }
                 ("done", _) => { let r = c.gift.take().and_then(|g| g.done()); match r { Some((n, true)) => self.open = Some(format!("/data/app/{n}")), r => { tinydroid_core::fw::sysui::toast(&mut m.vm, &r.map_or(tr!("The file can't be copied").into(), |x| tr!("Copied to Downloads: {0}", x.0)), 5000); } } }
-                ("ok", _) => c.busy = c.busy.saturating_sub(1), ("sound", _) => c.sound = true, ("turn", _) => m.turn(""), ("meter", _) => m.tell("Ltinydroid/Prefs;", "meter(Ljava/lang/String;)V", ""), ("fps", 1) => m.fps(v[0] as u32), ("t", 3) => m.touch(v[0] as i32, v[1], v[2]), ("w", 5) => m.wheel(v[0], v[1], v[2], v[3], v[4] != 0.), ("k", 3) => { let k = v[1] as i32; c.held.retain(|h| *h != k); if v[0] == 0. { c.held.push(k); } m.key(v[0] as i32, k, v[2] as i32); } ("x", _) => m.text(w.get(1).unwrap_or(&"")), ("c", _) => m.compose(w.get(1).unwrap_or(&"")), ("net", _) => self.net_toggle = true, _ => {} }
+                ("ok", _) => c.busy = c.busy.saturating_sub(1), ("quit", _) if self.internal => self.quit = true, ("sound", _) => c.sound = true, ("turn", _) => m.turn(""), ("meter", _) => m.tell("Ltinydroid/Prefs;", "meter(Ljava/lang/String;)V", ""), ("fps", 1) => m.fps(v[0] as u32), ("t", 3) => m.touch(v[0] as i32, v[1], v[2]), ("w", 5) => m.wheel(v[0], v[1], v[2], v[3], v[4] != 0.), ("k", 3) => { let k = v[1] as i32; c.held.retain(|h| *h != k); if v[0] == 0. { c.held.push(k); } m.key(v[0] as i32, k, v[2] as i32); } ("x", _) => m.text(w.get(1).unwrap_or(&"")), ("c", _) => m.compose(w.get(1).unwrap_or(&"")), ("net", _) => self.net_toggle = true, _ => {} }
         }
         if !ok { self.part(m); }
     }

@@ -355,7 +355,6 @@ fn main() {
                     // Keep the listener bound so the helper cannot connect before the server exists.
                     o.serve = Some(port);
                     o.serve_listener = Some(l);
-                    if let Err(e) = os::window_mac::spawn(port) { eprintln!("{e}"); }
                 }
             }
         }
@@ -387,6 +386,8 @@ fn main() {
         std::process::exit(1);
     }
     if let Some((v, Ok(()))) = mended { let _ = own::WAS.set(v); }
+    #[cfg(target_os = "macos")]
+    if let Some(p) = o.serve { if let Err(e) = os::window_mac::spawn(p) { eprintln!("{e}"); } }
     #[cfg(windows)]
     if let Some(f) = check { std::process::exit(os::check::run(&o.sys, &o.data, &f)); }
     if o.dex.is_empty() { let own = format!("{}/system/framework/tinydroid.dex", o.sys); o.dex = if std::path::Path::new(&own).exists() { own } else { at("target/tinydroid.dex") }; }
@@ -495,7 +496,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             None => {
                 println!("http://localhost:{p}/");
                 #[cfg(target_os = "macos")]
-                if let Some(l) = o.serve_listener.take() { serve::Serve::bound(l)? } else { serve::Serve::new(p)? }
+                if let Some(l) = o.serve_listener.take() { serve::Serve::bound(l)?.internal() } else { serve::Serve::new(p)? }
                 #[cfg(not(target_os = "macos"))]
                 serve::Serve::new(p)?
             }

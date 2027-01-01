@@ -2,7 +2,13 @@
 use std::os::fd::RawFd;
 pub type Sock = RawFd;
 type Addr = ([u8; 4], u16);
-fn last() -> i32 { super::errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(5)) }
+fn last() -> i32 {
+    let e = super::errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(5));
+    // The rest of the host expects Linux/Winsock 11 for EAGAIN; macOS uses 35.
+    #[cfg(target_os = "macos")]
+    if e == libc::EAGAIN { return 11; }
+    e
+}
 fn sys(r: isize) -> Result<usize, i32> { if r < 0 { Err(last()) } else { Ok(r as usize) } }
 fn addr(a: Addr) -> libc::sockaddr_in { let mut s: libc::sockaddr_in = unsafe { std::mem::zeroed() }; s.sin_family = libc::AF_INET as _; s.sin_port = a.1.to_be(); s.sin_addr.s_addr = u32::from_ne_bytes(a.0); s }
 fn back(a: &libc::sockaddr_in) -> Addr { (a.sin_addr.s_addr.to_ne_bytes(), u16::from_be(a.sin_port)) }

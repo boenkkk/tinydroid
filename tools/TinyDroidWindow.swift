@@ -1,9 +1,12 @@
 import AppKit
+import Network
+import Security
 
 final class Screen: NSView, NSWindowDelegate {
-    var socket: URLSessionWebSocketTask?
+    var conn: NWConnection?
     var bitmap: NSBitmapImageRep?
     var readyForDrop = false
+    var failures = 0
     let shared: UnsafeMutableRawPointer? = {
         guard let path = ProcessInfo.processInfo.environment["TINYDROID_FRAME"] else { return nil }
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
@@ -31,43 +34,110 @@ final class Screen: NSView, NSWindowDelegate {
         bitmap?.draw(in: area, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
     }
     func send(_ text: String) {
-        socket?.send(.string(text)) { error in
-            if let error { NSLog("Send failed: %@",error.localizedDescription) }
-            else if text.hasPrefix("t 0 ") || text.hasPrefix("t 1 ") { NSLog("Touch %d",text.hasPrefix("t 0 ") ? 0 : 1) }
-        }
+        guard let c = conn else { return }
+        let d = Array(text.utf8)
+        var mask = [UInt8](repeating: 0, count: 4); _ = SecRandomCopyBytes(kSecRandomDefault, 4, &mask)
+        var frame: [UInt8] = [0x81]
+        if d.count < 126 { frame.append(UInt8(d.count) | 0x80) }
+        else if d.count < 65536 { frame.append(126 | 0x80); frame.append(UInt8((d.count >> 8) & 0xff)); frame.append(UInt8(d.count & 0xff)) }
+        else { frame.append(127 | 0x80); let n = UInt64(d.count); for i in stride(from: 56, through: 0, by: -8) { frame.append(UInt8((n >> i) & 0xff)) } }
+        frame.append(contentsOf: mask)
+        for i in 0..<d.count { frame.append(d[i] ^ mask[i % 4]) }
+        c.send(content: Data(frame), completion: .contentProcessed { _ in })
     }
     func connect() {
-        let port = Int(ProcessInfo.processInfo.environment["TINYDROID_WINDOW_PORT"] ?? "8080") ?? 8080
-        var r = URLRequest(url: URL(string:"ws://127.0.0.1:\(port)/ws")!)
-        r.setValue("http://127.0.0.1:\(port)", forHTTPHeaderField:"Origin")
-        if shared != nil { r.setValue("1",forHTTPHeaderField:"X-TinyDroid-Frame") }
-        let s = URLSession.shared.webSocketTask(with:r)
-        s.maximumMessageSize = 32 << 20
-        socket = s
-        s.resume()
-        receive(s)
+        if failures > 20 { window?.title = "Tinydroid · No connection"; NSApp.terminate(nil); return }
+        let port = UInt16(ProcessInfo.processInfo.environment["TINYDROID_WINDOW_PORT"] ?? "8080") ?? 8080
+        let c = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+        conn = c
+        c.stateUpdateHandler = { [weak self] st in
+            if case .failed(let e) = st { NSLog("ws: %@", e.localizedDescription); self?.dropAndReconnect(c) }
+        }
+        c.start(queue: .global(qos: .userInitiated))
+        var req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://127.0.0.1:\(port)\r\n"
+        if shared != nil { req += "X-TinyDroid-Frame: 1\r\n" }
+        req += "\r\n"
+        c.send(content: Data(req.utf8), completion: .contentProcessed { [weak self] err in
+            if err != nil { self?.dropAndReconnect(c); return }
+            self?.readHTTP(c, Data())
+        })
     }
-    func receive(_ s: URLSessionWebSocketTask) {
-        s.receive { result in DispatchQueue.main.async {
-            guard s === self.socket else { return }
-            switch result {
-            case .failure(let e):
-                NSLog("%@",e.localizedDescription)
-                self.window?.title = "Tinydroid · Connecting…"
-                self.socket = nil
-                // The host may still be binding its listener when we first connect.
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.5) {
-                    guard self.window != nil else { return }
-                    self.connect()
-                }
-                return
-            case .success(.data(let d)):
-                if self.frameData(d) { self.needsDisplay = true; self.send("ok") }
-                else { NSLog("Invalid frame"); s.cancel(); return }
-            default: break
+    func dropAndReconnect(_ c: NWConnection) {
+        DispatchQueue.main.async {
+            guard c === self.conn else { return }
+            self.conn = nil
+            self.window?.title = "Tinydroid · Connecting…"
+            self.failures += 1
+            c.cancel()
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5) {
+                guard self.window != nil else { return }
+                self.connect()
             }
-            self.receive(s)
-        }}
+        }
+    }
+    func readHTTP(_ c: NWConnection, _ buf: Data) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, err in
+            guard let self, c === self.conn else { return }
+            if err != nil || data == nil { self.dropAndReconnect(c); return }
+            var b = buf; b.append(data!)
+            if let r = b.range(of: Data("\r\n\r\n".utf8)) {
+                let rest = b[r.upperBound...]
+                self.readFrame(c, Data(rest), opcode: 0, body: Data())
+            } else if b.count < 65536 {
+                self.readHTTP(c, b)
+            } else {
+                self.dropAndReconnect(c)
+            }
+        }
+    }
+    func readExact(_ c: NWConnection, _ need: Int, _ got: Data, _ done: @escaping (Data) -> Void) {
+        if got.count >= need { done(got); return }
+        c.receive(minimumIncompleteLength: 1, maximumLength: max(1, need - got.count)) { [weak self] data, _, _, err in
+            guard let self, c === self.conn else { return }
+            if err != nil || data == nil { self.dropAndReconnect(c); return }
+            var b = got; b.append(data!); self.readExact(c, need, b, done)
+        }
+    }
+    func readFrame(_ c: NWConnection, _ buf: Data, opcode: Int, body: Data) {
+        readExact(c, 2, buf) { [weak self] b in
+            guard let self, c === self.conn else { return }
+            let bytes = [UInt8](b)
+            let b0 = bytes[0], b1 = bytes[1]
+            let fin = (b0 & 0x80) != 0
+            let op = Int(b0 & 0x0f)
+            var ln = Int(b1 & 0x7f)
+            let hdrLen = ln == 126 ? 4 : ln == 127 ? 10 : 2
+            self.readExact(c, hdrLen, b) { b2 in
+                guard c === self.conn else { return }
+                let bb = [UInt8](b2)
+                var off = 2
+                if ln == 126 { ln = Int(bb[2]) << 8 | Int(bb[3]); off = 4 }
+                else if ln == 127 { ln = 0; for i in 0..<8 { ln = (ln << 8) | Int(bb[2+i]) }; off = 10 }
+                let rest = b2.dropFirst(off)
+                self.readExact(c, ln, Data(rest)) { b3 in
+                    guard c === self.conn else { return }
+                    let payload = b3.prefix(ln)
+                    let remain = Data(b3.dropFirst(ln))
+                    let curOp = op != 0 ? op : opcode
+                    var curBody = body; curBody.append(payload)
+                    if op == 8 { self.dropAndReconnect(c); return }
+                    if op == 9 { /* ping - ignore; server doesn't need pong from client */ self.readFrame(c, remain, opcode: curOp, body: curBody); return }
+                    if fin {
+                        if curOp == 2 {
+                            let data = curBody
+                            DispatchQueue.main.async {
+                                guard c === self.conn else { return }
+                                if self.frameData(data) { self.failures = 0; self.needsDisplay = true; self.send("ok") }
+                                else { NSLog("Invalid frame"); self.dropAndReconnect(c); return }
+                            }
+                        }
+                        self.readFrame(c, remain, opcode: 0, body: Data())
+                    } else {
+                        self.readFrame(c, remain, opcode: curOp, body: curBody)
+                    }
+                }
+            }
+        }
     }
     func frameData(_ d: Data) -> Bool {
         guard d.count >= 12, d.count%4 == 0 else { return false }
@@ -156,7 +226,7 @@ final class Screen: NSView, NSWindowDelegate {
     @objc func key(_ sender: AnyObject) { let tag = (sender as? NSControl)?.tag ?? (sender as? NSMenuItem)?.tag ?? 4; tap(tag) }
     func tap(_ k: Int) { send("k 0 \(k) 0"); send("k 1 \(k) 0") }
     @objc func turnScreen() { send("turn") }
-    @objc func reconnect() { socket?.cancel(); bitmap = nil; connect() }
+    @objc func reconnect() { conn?.cancel(); conn = nil; bitmap = nil; connect() }
     @objc func openApk() {
         let p = NSOpenPanel()
         p.allowsMultipleSelection = false
@@ -177,6 +247,20 @@ final class Screen: NSView, NSWindowDelegate {
     @objc func paste() {
         if let t = NSPasteboard.general.string(forType: NSPasteboard.PasteboardType.string), !t.isEmpty { send("x "+t) }
     }
+    func sendData(_ data: Data) {
+        guard let c = conn else { return }
+        let d = [UInt8](data)
+        var mask = [UInt8](repeating: 0, count: 4); _ = SecRandomCopyBytes(kSecRandomDefault, 4, &mask)
+        var frame: [UInt8] = [0x82]
+        if d.count < 126 { frame.append(UInt8(d.count) | 0x80) }
+        else if d.count < 65536 { frame.append(126 | 0x80); frame.append(UInt8((d.count >> 8) & 0xff)); frame.append(UInt8(d.count & 0xff)) }
+        else { frame.append(127 | 0x80); let n = UInt64(d.count); for i in stride(from: 56, through: 0, by: -8) { frame.append(UInt8((n >> i) & 0xff)) } }
+        frame.append(contentsOf: mask)
+        for i in 0..<d.count { frame.append(d[i] ^ mask[i % 4]) }
+        let sem = DispatchSemaphore(value: 0)
+        c.send(content: Data(frame), completion: .contentProcessed { _ in sem.signal() })
+        _ = sem.wait(timeout: .now() + 30)
+    }
     func sendFile(path: String) {
         let url = URL(fileURLWithPath: path)
         let name = url.lastPathComponent
@@ -190,9 +274,7 @@ final class Screen: NSView, NSWindowDelegate {
                 while true {
                     let chunk = try h.read(upToCount: 60000) ?? Data()
                     if chunk.isEmpty { break }
-                    let sem = DispatchSemaphore(value: 0)
-                    self.socket?.send(.data(chunk)) { _ in sem.signal() }
-                    _ = sem.wait(timeout: .now() + 30)
+                    self.sendData(chunk)
                 }
             } catch {
                 NSLog("sendFile: %@", error.localizedDescription)
@@ -209,7 +291,20 @@ final class Screen: NSView, NSWindowDelegate {
         for u in items { if u.isFileURL { sendFile(path: u.path); ok = true } }
         return ok
     }
-    func windowWillClose(_ notification: Notification) { socket?.cancel(); NSApp.terminate(nil) }
+    func windowWillClose(_ notification: Notification) {
+        let c = conn
+        conn = nil
+        if let c { sendQuit(c) }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.3) { c?.cancel(); NSApp.terminate(nil) }
+    }
+    func sendQuit(_ c: NWConnection) {
+        let d = Array("quit".utf8)
+        var mask = [UInt8](repeating: 0, count: 4); _ = SecRandomCopyBytes(kSecRandomDefault, 4, &mask)
+        var frame: [UInt8] = [0x81, UInt8(d.count) | 0x80]
+        frame.append(contentsOf: mask)
+        for i in 0..<d.count { frame.append(d[i] ^ mask[i % 4]) }
+        c.send(content: Data(frame), completion: .contentProcessed { _ in c.cancel() })
+    }
 }
 final class NavBar: NSView {
     weak var target: Screen?
