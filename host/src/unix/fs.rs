@@ -33,6 +33,25 @@ fn carve(t: &mut BTreeMap<usize, M>, a: usize, e: usize) -> Vec<(usize, M)> {
     o
 }
 fn up(n: usize) -> usize { (n + 4095) & !4095 }
+/// macOS: a page of this computer, and the start of the one a place is in.
+#[cfg(target_os = "macos")]
+fn up16(n: usize) -> usize { (n + 16383) & !16383 }
+/// macOS: contents of [a, a + n) gone. What lies on whole pages of this computer becomes new zero
+/// pages (cheap); what is left of them is written with zeros, and a page that is not all in it
+/// stays as it is.
+#[cfg(target_os = "macos")]
+pub fn wipe(a: usize, n: usize) {
+    if n == 0 { return; }
+    let e = a + n;
+    let (w, z) = (up16(a), e & !16383);
+    if z > w {
+        unsafe { libc::mmap(w as *mut _, z - w, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0); }
+        if a < w { unsafe { std::ptr::write_bytes(a as *mut u8, 0, w - a); } }
+        if z < e { unsafe { std::ptr::write_bytes(z as *mut u8, 0, e - z); } }
+    } else {
+        unsafe { std::ptr::write_bytes(a as *mut u8, 0, n); }
+    }
+}
 
 // ---- one place for all mappings of the guest, so that cold.rs can keep a table of their pages ----
 const ARENA: usize = 1 << 30;
@@ -43,7 +62,15 @@ static TOP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new
 /// Its address, and how many of its pages have been used
 pub fn arena() -> (usize, usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    if LO.load(Relaxed) == 0 { let p = unsafe { libc::mmap(std::ptr::null_mut(), ARENA, 0, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) }; if p != libc::MAP_FAILED { LO.store(p as usize, Relaxed); TOP.store(p as usize, Relaxed); let mut t = PLACE.lock().unwrap(); t.lo = p as usize; t.top = t.lo; } }
+    if LO.load(Relaxed) == 0 {
+        // macOS: the guest's memory is this one mapping and never closed for this program (the
+        // pages of this computer are 16 KiB, the guest's 4 KiB; MAPS knows what the guest may do
+        // with its own), since no page of it can be opened one by one
+        #[cfg(target_os = "linux")] let prot = 0;
+        #[cfg(target_os = "macos")] let prot = libc::PROT_READ | libc::PROT_WRITE;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), ARENA, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+        if p != libc::MAP_FAILED { LO.store(p as usize, Relaxed); TOP.store(p as usize, Relaxed); let mut t = PLACE.lock().unwrap(); t.lo = p as usize; t.top = t.lo; }
+    }
     (LO.load(Relaxed), (TOP.load(Relaxed) - LO.load(Relaxed)) / 4096)
 }
 fn inside(a: usize) -> bool { let l = LO.load(std::sync::atomic::Ordering::Relaxed); l != 0 && a >= l && a - l < ARENA }
@@ -69,6 +96,9 @@ fn kept(a: usize) -> bool { inside(a) || caged(a) }
 /// Address space for n bytes; None if there is no room for them, then the kernel chooses.
 fn find(n: usize) -> Option<usize> {
     arena();
+    // (macOS: whole pages of this computer only)
+    #[cfg(target_os = "macos")]
+    let n = up16(n);
     let mut t = PLACE.lock().unwrap();
     if t.lo == 0 { return None; }
     if let Some((a, l)) = t.free.iter().find(|x| *x.1 >= n).map(|x| (*x.0, *x.1)) { t.free.remove(&a); if l > n { t.free.insert(a + n, l - n); } return Some(a); }
@@ -79,9 +109,22 @@ fn find(n: usize) -> Option<usize> {
 }
 /// Nothing is mapped at [a, a + n) any more; the place stays ours.
 fn leave(a: usize, n: usize) {
-    unsafe { libc::mmap(a as *mut _, n, 0, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED, -1, 0); }
+    #[cfg(target_os = "linux")]
+    let (mut a, mut n) = {
+        unsafe { libc::mmap(a as *mut _, n, 0, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED, -1, 0); }
+        (a, n)
+    };
+    // macOS: only whole pages of this computer can be used again; the rest of them is zeroed
+    #[cfg(target_os = "macos")]
+    let (mut a, mut n) = {
+        let (w, z) = (up16(a), (a + n) & !16383);
+        if z <= w { wipe(a, n); return; }
+        if a < w { wipe(a, w - a); }
+        if z < a + n { wipe(z, a + n - z); }
+        wipe(w, z - w);
+        (w, z - w)
+    };
     let mut t = PLACE.lock().unwrap();
-    let (mut a, mut n) = (a, n);
     if let Some(l) = t.free.remove(&(a + n)) { n += l; }
     if let Some((b, l)) = t.free.range(..a).next_back().map(|x| (*x.0, *x.1)) { if b + l == a { t.free.remove(&b); a = b; n += l; } }
     t.free.insert(a, n);
@@ -156,18 +199,47 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
         let mut p = a;
         while p < m.end {
             let n = ((m.end - p) / 4096).min(4096);
-            if unsafe { libc::mincore(p as *mut _, n * 4096, inc.as_mut_ptr()) } != 0 { break; }
+            if unsafe { libc::mincore(p as *mut libc::c_void, n * 4096, inc.as_mut_ptr() as *mut libc::c_char) } != 0 { break; }
             let mut run = 0;
             for i in 0..=n {
                 let zero = i < n && inc[i] & 1 != 0 && unsafe { std::slice::from_raw_parts((p + i * 4096) as *const u128, 256) }.iter().all(|v| *v == 0);
-                if zero { run += 1; } else if run > 0 { unsafe { libc::madvise((p + (i - run) * 4096) as *mut _, run * 4096, libc::MADV_DONTNEED); } z += run * 4096; run = 0; }
+                if zero { run += 1; } else if run > 0 {
+                    let (a, n) = (p + (i - run) * 4096, run * 4096);
+                    #[cfg(target_os = "linux")]
+                    unsafe { libc::madvise(a as *mut _, n, libc::MADV_DONTNEED); }
+                    #[cfg(target_os = "macos")]
+                    super::zero_pages(a, n, m.prot);
+                    z += n;
+                    run = 0;
+                }
             }
             p += n * 4096;
         }
     } }
     drop(t);
-    if deep { unsafe { libc::malloc_trim(0); } crate::cold::settle(None); }
+    if deep { #[cfg(target_os = "linux")] unsafe { libc::malloc_trim(0); } crate::cold::settle(None); }
     (f, z, true)
+}
+
+/// Page-aligned anonymous pieces of [a, e), with their protections.
+#[cfg(target_os = "macos")]
+fn anon_parts(a: usize, e: usize) -> Option<Vec<(usize, usize, i32)>> {
+    let a = a & !4095;
+    let e = up(e);
+    let t = MAPS.lock().unwrap();
+    let mut out = vec![];
+    let mut at = a;
+    for (&k, m) in t.range(..=a).next_back().into_iter().chain(t.range(a + 1..e)) {
+        if k > at { return None; }
+        if m.end <= at { continue; }
+        if !m.anon { return None; }
+        let s = at.max(k);
+        let z = e.min(m.end);
+        if z > s { out.push((s, z, m.prot)); }
+        at = m.end;
+        if at >= e { break; }
+    }
+    if at < e { None } else { Some(out) }
 }
 
 /// Is all of [a, e) memory that the guest has mapped itself? Nothing else may be changed by it.
@@ -266,7 +338,7 @@ impl HostFs {
             if unsafe { libc::fstat(f.fd, &mut s) } != 0 || (s.st_dev as u64, s.st_ino as u64) != ino { continue; }
             unsafe {
                 let n = libc::open(CString::new(to).unwrap_or_default().as_ptr(), libc::fcntl(f.fd, libc::F_GETFL) & 3 | libc::O_CLOEXEC);
-                if n >= 0 { libc::dup3(n, f.fd, libc::O_CLOEXEC); libc::close(n); f.ram = ram; }
+                if n >= 0 { let d = libc::fcntl(n, libc::F_DUPFD_CLOEXEC, f.fd); if d >= 0 { libc::dup2(d, f.fd); libc::close(d); } libc::close(n); f.ram = ram; }
             }
         }
         if let Some(p) = shut { let _ = std::fs::set_permissions(to, p); }
@@ -393,9 +465,14 @@ fn walk(d: &str, f: &mut dyn FnMut(String, std::fs::Metadata)) { for n in names(
 /// For ahead.rs: flags and mode
 fn plain(p: *const u8, w: [u32; 3]) -> ahead::Got { let fd = unsafe { libc::open(p as *const libc::c_char, w[0] as i32, w[1] as libc::c_uint) }; if fd < 0 { Err(last() as u32) } else { Ok(fd as isize) } }
 pub fn shut(h: isize) { unsafe { libc::close(h as i32); } }
-fn e(x: std::io::Error) -> i32 { x.raw_os_error().unwrap_or(5) }
-fn last() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(5) }
+fn e(x: std::io::Error) -> i32 { super::errno(x.raw_os_error().unwrap_or(5)) }
+fn last() -> i32 { super::errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(5)) }
 /// What is in a directory. The C library would let the kernel write into its heap, which may be locked (see cold.rs).
+#[cfg(target_os = "macos")]
+pub fn names(p: &str) -> Result<Vec<String>, i32> {
+    std::fs::read_dir(p).map_err(e).map(|it| it.filter_map(|x| x.ok()).filter_map(|x| x.file_name().into_string().ok()).collect())
+}
+#[cfg(target_os = "linux")]
 pub fn names(p: &str) -> Result<Vec<String>, i32> {
     let fd = unsafe { libc::open(CString::new(p).map_err(|_| EINVAL)?.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
     if fd < 0 { return Err(last()); }
@@ -416,6 +493,40 @@ pub fn names(p: &str) -> Result<Vec<String>, i32> {
     unsafe { libc::close(fd); }
     Ok(v)
 }
+#[cfg(target_os = "linux")] unsafe fn errno_ptr() -> *mut i32 { libc::__errno_location() }
+#[cfg(target_os = "macos")] unsafe fn errno_ptr() -> *mut i32 { libc::__error() }
+/// mremap on Linux; on macOS the same by a new mapping, a copy and the old one unmapped.
+#[cfg(target_os = "linux")]
+unsafe fn remap(a: *mut libc::c_void, o: usize, n: usize, f: i32, to: usize) -> *mut libc::c_void {
+    if f == 3 { libc::mremap(a, o, n, f, to) } else { libc::mremap(a, o, n, f) }
+}
+/// macOS: what a file mapping is filled from. What lies behind the end of the file stays zero.
+#[cfg(target_os = "macos")]
+fn fill(fd: i32, off: u64, p: usize, len: usize) {
+    let mut done = 0;
+    while done < len { let r = unsafe { libc::pread(fd, (p + done) as *mut _, len - done, (off + done as u64) as i64) }; if r <= 0 { break; } done += r as usize; }
+}
+/// macOS: [a, a + n) is the guest's, or a place of our arena that nobody uses now.
+#[cfg(target_os = "macos")]
+fn own(a: usize, n: usize) -> bool {
+    let l = LO.load(std::sync::atomic::Ordering::Relaxed);
+    match a.checked_add(n) {
+        Some(e) => l != 0 && a >= l && e <= l + ARENA || ours(a, e),
+        None => false,
+    }
+}
+/// macOS: where a mapping of n bytes goes. There is no mapping of the kernel for it: all of the
+/// guest's memory is memory of this program, so its pages of 4 KiB can be used one by one.
+#[cfg(target_os = "macos")]
+fn alloc_soft(n: usize) -> Result<usize, i32> {
+    if let Some(p) = find(n) { return Ok(p); }
+    // more than our arena holds: a place of its own from the system (Dart and everything made with
+    // Flutter, and V8, keep gigabytes for themselves)
+    let q = unsafe { libc::mmap(std::ptr::null_mut(), up16(n), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+    if q == libc::MAP_FAILED { return Err(last()); }
+    Ok(q as usize)
+}
+unsafe fn sync_hint(fd: i32) { #[cfg(target_os = "linux")] { libc::sync_file_range(fd, 0, 0, 2); } #[cfg(target_os = "macos")] { libc::fsync(fd); } }
 impl Fs for HostFs {
     fn open(&mut self, path: &str, flags: i32, mode: u32) -> Result<u32, i32> {
         self.letters(path, false);
@@ -426,9 +537,17 @@ impl Fs for HostFs {
         // root could write to it all the same, but no app is root
         if flags & 3 != 0 && there.as_ref().is_ok_and(|m| m.permissions().readonly()) { return Err(EACCES); }
         // creation flags are the same on every Linux, the rest is ours
+        #[cfg(target_os = "linux")]
         let f = (flags & (3 | O_CREAT | O_EXCL | O_TRUNC)) | libc::O_CLOEXEC;
+        #[cfg(target_os = "macos")]
+        let f = (flags & 3)
+            | if flags & O_CREAT != 0 { libc::O_CREAT } else { 0 }
+            | if flags & O_EXCL != 0 { libc::O_EXCL } else { 0 }
+            | if flags & O_TRUNC != 0 { libc::O_TRUNC } else { 0 }
+            | if flags & O_APPEND != 0 { libc::O_APPEND } else { 0 }
+            | libc::O_CLOEXEC;
         let (q, k) = (CString::new(p.clone()).map_err(|_| EINVAL)?, ahead::key(p.as_bytes()));
-        let fd = match ahead::open(k, q.as_bytes_with_nul(), [f as u32, (mode | 0o600) & most(path), 0], there.is_err() && flags & O_CREAT == 0, plain) { Ok(fd) => fd as i32, Err(ahead::LATER) => return Err(SOON), Err(e) => { unsafe { *libc::__errno_location() = e as i32; } -1 } };
+        let fd = match ahead::open(k, q.as_bytes_with_nul(), [f as u32, (mode | 0o600) & most(path), 0], there.is_err() && flags & O_CREAT == 0, plain) { Ok(fd) => fd as i32, Err(ahead::LATER) => return Err(SOON), Err(e) => return Err(e as i32) };
         if fd >= 0 { ahead::note(k, flags & (3 | O_CREAT) != 0); }
         if std::env::var("TINYDROID_FILES").is_ok() { println!("file {} {path} {}", if fd < 0 { "none" } else { "open" }, std::fs::metadata(&p).map_or(0, |m| m.len())); }
         if fd < 0 { return Err(last()); }
@@ -454,7 +573,7 @@ impl Fs for HostFs {
     fn fsync(&mut self, h: u32) {
         let Some(Some(f)) = self.fds.get(h as usize) else { return };
         if f.ram { return; }
-        if disk::safe() { unsafe { libc::fdatasync(f.fd); } return; }
+        if disk::safe() { unsafe { #[cfg(target_os = "linux")] libc::fdatasync(f.fd); #[cfg(target_os = "macos")] libc::fsync(f.fd); } return; }
         // what follows in the next seconds goes along
         let mut s: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(f.fd, &mut s) } != 0 { return; }
@@ -473,20 +592,20 @@ impl Fs for HostFs {
             if x.1 == 0 { x.1 = now + LATER; }
             if now < x.1 { return true; }
             // the disk is told to begin; nobody waits for it
-            unsafe { libc::sync_file_range(x.0, 0, 0, 2); libc::close(x.0); }
+            unsafe { sync_hint(x.0); libc::close(x.0); }
             false
         });
     }
     fn fstat(&mut self, h: u32) -> Result<Stat, i32> {
         let mut s: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(self.fd(h)?, &mut s) } < 0 { return Err(last()); }
-        Ok(Stat { mode: s.st_mode, size: s.st_size as u64, mtime: s.st_mtime * 1000 + s.st_mtime_nsec / 1_000_000, ino: number(s.st_dev as u64, s.st_ino as u64), nlink: s.st_nlink as u32 })
+        Ok(Stat { mode: s.st_mode as u32, size: s.st_size as u64, mtime: s.st_mtime * 1000 + s.st_mtime_nsec / 1_000_000, ino: number(s.st_dev as u64, s.st_ino as u64), nlink: s.st_nlink as u32 })
     }
     fn stat(&mut self, path: &str, follow: bool) -> Result<Stat, i32> { self.letters(path, false); let p = self.real(path).0; (if follow || self.inside(&p) { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) }).map(|m| Self::st(&m)).map_err(e) }
     fn truncate(&mut self, h: u32, len: u64) -> Result<(), i32> {
         if unsafe { libc::ftruncate(self.fd(h)?, len as i64) } < 0 { Err(last()) } else { Ok(()) }
     }
-    fn sync(&mut self) { for (_, (d, _)) in std::mem::take(&mut self.later) { unsafe { libc::sync_file_range(d, 0, 0, 2); libc::close(d); } } }
+    fn sync(&mut self) { for (_, (d, _)) in std::mem::take(&mut self.later) { unsafe { sync_hint(d); libc::close(d); } } }
     fn list(&mut self, path: &str) -> Result<Vec<String>, i32> { self.letters(path, true); let mut v = names(&self.real(path).0)?; if crate::vault::above(path) { v.retain(|n| !crate::vault::ours(&format!("{}/{n}", norm(path)))); } let pre = format!("{}/", norm(path)); v.extend(self.extra.keys().filter_map(|k| k.strip_prefix(&pre)).filter(|k| !k.contains('/')).map(|k| k.to_string())); if self.pc.is_some() && matches!(pre.as_str(), "/sdcard/" | "/storage/emulated/0/") { v.push("Computer".into()); } v.sort(); v.dedup(); Ok(v) }
     fn mkdir(&mut self, path: &str) -> Result<(), i32> { let (p, w) = self.real(path); if !w { return Err(30); } std::fs::DirBuilder::new().mode(most(path)).create(p).map_err(e) }
     fn remove(&mut self, path: &str, dir: Option<bool>) -> Result<(), i32> {
@@ -513,6 +632,7 @@ impl Fs for HostFs {
         if m.mode() & 0o777 == mode { Ok(()) } else { std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).map_err(e) }
     }
     fn readlink(&mut self, p: &str) -> Result<String, i32> { let p = self.real(p).0; if self.inside(&p) { return Err(EINVAL); } std::fs::read_link(p).map(|p| p.to_string_lossy().into_owned()).map_err(e) }
+    #[cfg(target_os = "linux")]
     fn map(&mut self, h: u32, off: u64, len: usize, write: bool, shared: bool) -> Result<*mut u8, i32> {
         let pg = off & 4095;
         if write && shared { if let Some(Some(f)) = self.fds.get_mut(h as usize) { f.mapped = true; } }
@@ -526,7 +646,26 @@ impl Fs for HostFs {
         if !write && len > 65536 { hide(p as usize, len); }
         unsafe { Ok((p as *mut u8).add(pg as usize)) }
     }
+    /// macOS: what a file gives is copied into the guest's memory (a page of this computer is
+    /// 16 KiB, so a mapping of a file at an offset of 4 KiB cannot be one of the system).
+    #[cfg(target_os = "macos")]
+    fn map(&mut self, h: u32, off: u64, len: usize, write: bool, shared: bool) -> Result<*mut u8, i32> {
+        let fd = self.fd(h)?;
+        if write && shared { if let Some(Some(f)) = self.fds.get_mut(h as usize) { f.mapped = true; } }
+        if len == 0 { return Err(EINVAL); }
+        let n = up(len);
+        let p = alloc_soft(n)?;
+        fill(fd, off, p, len);
+        put(p, n, Some(M { end: 0, anon: true, clean: false, prot: if write { 3 } else { 1 }, private: !shared }));
+        Ok(p as *mut u8)
+    }
+    #[cfg(target_os = "linux")]
     fn unmap(&mut self, p: *mut u8, len: usize) { let a = p as usize & !4095; put(a, len + (p as usize - a), None); unsafe { libc::munmap(a as *mut _, len + (p as usize - a)); } }
+    #[cfg(target_os = "macos")]
+    fn unmap(&mut self, p: *mut u8, len: usize) { self.munmap(p as u64, len); }
+    #[cfg(target_os = "macos")]
+    fn mmap(&mut self, a: u64, n: usize, prot: i32, flags: i32, h: Option<u32>, off: u64) -> Result<u64, i32> { self.mmap_soft(a, n, prot, flags, h, off) }
+    #[cfg(target_os = "linux")]
     fn mmap(&mut self, a: u64, n: usize, prot: i32, flags: i32, h: Option<u32>, off: u64) -> Result<u64, i32> {
         let fd = match h { Some(h) => self.fd(h)?, None => -1 };
         // code of the guest is only read, and a file in memory may lie where nothing can be run
@@ -540,18 +679,32 @@ impl Fs for HostFs {
         let place = if fixed || n == 0 { None } else { find(up(n)) };
         if fixed { if prot != 0 && h.is_none() { enter(a as usize, a as usize + up(n)); } if kept(a as usize) { crate::cold::gone(a as usize, up(n)); } }
         let (a, flags) = match place { Some(p) => (p as u64, flags | 0x10), None => (a, flags) };
-        let p = unsafe { libc::mmap(a as *mut _, n, prot, flags & 0x10_007f | if h.is_none() { libc::MAP_ANONYMOUS } else { 0 } | libc::MAP_NORESERVE, fd, off as i64) };
-        if p == libc::MAP_FAILED { let e = last(); if let Some(p) = place { leave(p, up(n)); } return Err(e); }
+        let mflags = flags & 0x10_007f | if h.is_none() { libc::MAP_ANONYMOUS } else { 0 } | libc::MAP_NORESERVE;
+        let p = unsafe { libc::mmap(a as *mut _, n, prot, mflags, fd, off as i64) };
+        if p == libc::MAP_FAILED { let e = last(); if std::env::var_os("TINYDROID_MAPDBG").is_some() { eprintln!("mmap failed a={a:x} n={n:x} prot={prot} mflags={mflags:x} fd={fd} off={off:x} e={e}"); } if let Some(p) = place { leave(p, up(n)); } return Err(e); }
         // private pages that somebody writes to, now or later (see mprotect)
         if kept(p as usize) { crate::cold::guest(p as usize, up(n), prot, h.is_some(), flags & 1 == 0 && (h.is_none() || prot & 2 != 0)); }
         put(p as usize, n, Some(M { end: 0, anon: h.is_none() && flags & 2 != 0, clean: h.is_some() && prot & 2 == 0, prot, private: flags & 1 == 0 }));
         if h.is_some() && prot & 2 == 0 { unsafe { libc::madvise(p, n, libc::MADV_RANDOM); } super::exact(p as usize, n); }
         Ok(p as u64)
     }
+    #[cfg(target_os = "linux")]
     fn munmap(&mut self, a: u64, n: usize) {
         let l = carve(&mut MAPS.lock().unwrap(), a as usize, a as usize + up(n));
         for (k, m) in l { if inside(k) { crate::cold::gone(k, m.end - k); leave(k, m.end - k); } else { if caged(k) { crate::cold::gone(k, m.end - k); } unsafe { libc::munmap(k as *mut _, m.end - k); } } }
     }
+    /// macOS: there is no unmapping of the system for a piece of 4 KiB; what a mapping leaves is
+    /// given back to the arena as whole pages of this computer, or only zeroed.
+    #[cfg(target_os = "macos")]
+    fn munmap(&mut self, a: u64, n: usize) {
+        let l = carve(&mut MAPS.lock().unwrap(), a as usize, a as usize + up(n));
+        for (k, m) in l {
+            let (x, len) = (k, m.end - k);
+            if inside(x) { crate::cold::gone(x, len); leave(x, len); }
+            else { if caged(x) { crate::cold::gone(x, len); } wipe(x, len); }
+        }
+    }
+    #[cfg(target_os = "linux")]
     fn mprotect(&mut self, a: u64, n: usize, p: i32) {
         let p = p & 3;
         if !ours(a as usize, a as usize + up(n)) { eprintln!("mprotect of memory that is not the guest's: {a:x} {n:x}"); return; }
@@ -561,13 +714,29 @@ impl Fs for HostFs {
         unsafe { libc::mprotect(a as *mut _, n, p); }
         for (k, m) in l { if kept(k) { crate::cold::guest(k, m.end - k, p, !m.anon, m.anon || m.private && !(m.clean && p & 2 == 0)); } }
     }
+    /// macOS: what the guest may do with a page of 4 KiB is only remembered. Four of them lie on
+    /// one page of this computer, which stays open to this program whatever they say; that no
+    /// page is closed is why a fault of the guest is one of this program yet (see trap.rs).
+    #[cfg(target_os = "macos")]
+    fn mprotect(&mut self, a: u64, n: usize, p: i32) {
+        let p = p & 3;
+        if !ours(a as usize, a as usize + up(n)) { eprintln!("mprotect of memory that is not the guest's: {a:x} {n:x}"); return; }
+        if p != 0 { enter(a as usize, a as usize + up(n)); }
+        crate::cold::whole(a as usize, up(n));
+        let mut t = MAPS.lock().unwrap();
+        let l = carve(&mut t, a as usize, a as usize + up(n));
+        for (k, m) in &l { t.insert(*k, M { clean: false, prot: p, ..*m }); }
+        drop(t);
+        for (k, m) in l { if kept(k) { crate::cold::guest(k, m.end - k, p, false, true); } }
+    }
+    #[cfg(target_os = "linux")]
     fn mremap(&mut self, a: u64, o: usize, n: usize, f: i32) -> Result<u64, i32> {
         let (x, o, n) = (a as usize, up(o), up(n));
         let mine = inside(x);
         crate::cold::whole(x, o);
         // in our own place there is never room behind a mapping: it moves to where there is
         let to = if mine && n > o && f & 1 != 0 { find(n) } else { None };
-        let p = match to { Some(t) => unsafe { libc::mremap(a as *mut _, o, n, 3, t) }, None => unsafe { libc::mremap(a as *mut _, o, n, f & 1) } };
+        let p = match to { Some(t) => unsafe { remap(a as *mut _, o, n, 3, t) }, None => unsafe { remap(a as *mut _, o, n, f & 1, 0) } };
         if p == libc::MAP_FAILED { let e = last(); if let Some(t) = to { leave(t, n); } return Err(e); }
         let old = { let mut t = MAPS.lock().unwrap(); carve(&mut t, x, x + o) };
         let m = old.first().map(|x| x.1);
@@ -577,12 +746,29 @@ impl Fs for HostFs {
         if let (true, Some(m)) = (kept(p as usize), m) { crate::cold::guest(p as usize, n, m.prot, !m.anon, m.anon || m.private && !m.clean); }
         Ok(p as u64)
     }
+    /// macOS: a new place, a copy of what was there, and the old one given back.
+    #[cfg(target_os = "macos")]
+    fn mremap(&mut self, a: u64, o: usize, n: usize, _f: i32) -> Result<u64, i32> {
+        let (x, o, n) = (a as usize, up(o), up(n));
+        crate::cold::whole(x, o);
+        // in our own place there is never room behind a mapping: it goes to where there is
+        let p = alloc_soft(n)?;
+        unsafe { std::ptr::copy_nonoverlapping(x as *const u8, p as *mut u8, o.min(n)); }
+        if n > o { unsafe { std::ptr::write_bytes((p + o) as *mut u8, 0, n - o); } }
+        let m = { let mut t = MAPS.lock().unwrap(); carve(&mut t, x, x + o) }.first().map(|x| x.1);
+        put(p, n, m);
+        if inside(x) { crate::cold::gone(x, o); leave(x, o); }
+        else { if caged(x) { crate::cold::gone(x, o); } wipe(x, o); }
+        if let (true, Some(m)) = (kept(p), m) { crate::cold::guest(p, n, m.prot, false, true); }
+        Ok(p as u64)
+    }
+    #[cfg(target_os = "linux")]
     fn move_to(&mut self, a: u64, o: usize, n: usize, to: u64) -> Result<u64, i32> {
         let (x, o, n, t) = (a as usize, up(o), up(n), to as usize);
         crate::cold::whole(x, o);
         // what the packer has in its hands of the place where it goes would be dropped there after the move
         crate::cold::whole(t, n);
-        if unsafe { libc::mremap(x as *mut _, o, n, 3, t) } == libc::MAP_FAILED { return Err(last()); }
+        if unsafe { remap(x as *mut _, o, n, 3, t) } == libc::MAP_FAILED { return Err(last()); }
         crate::cold::gone(t, n);
         let m = { let mut k = MAPS.lock().unwrap(); carve(&mut k, x, x + o) }.first().map(|x| x.1);
         put(t, n, m);
@@ -590,13 +776,28 @@ impl Fs for HostFs {
         if let (true, Some(m)) = (kept(t), m) { crate::cold::guest(t, n, m.prot, !m.anon, m.anon || m.private && !m.clean); }
         Ok(to)
     }
+    /// macOS: the caller does the same itself, with a new mapping and a copy.
+    #[cfg(target_os = "macos")]
+    fn move_to(&mut self, _a: u64, _o: usize, _n: usize, _to: u64) -> Result<u64, i32> { Err(ENOSYS) }
+    #[cfg(target_os = "linux")]
     fn madvise(&mut self, a: u64, n: usize, k: i32) {
         // "free whenever you need it" is now: until then the pages would count as ours
         let k = if k == 8 { 4 } else { k };
         if matches!(k, 0..=4 | 8 | 9) && ours(a as usize, a as usize + up(n)) { unsafe { libc::madvise(a as *mut _, n, k); } }
     }
+    /// macOS: Darwin's MADV_DONTNEED does not drop dirty pages, so the guest gets new zero pages.
+    #[cfg(target_os = "macos")]
+    fn madvise(&mut self, a: u64, n: usize, k: i32) {
+        if k == 4 || k == 8 {
+            if let Some(l) = anon_parts(a as usize, a as usize + up(n)) { for (s, e, _) in l { super::zero_pages(s, e - s, 0); } }
+        }
+    }
     fn zero(&mut self, a: u64, n: usize) -> bool {
         let (a, e) = (a as usize, a as usize + n);
+        #[cfg(target_os = "macos")]
+        if let Some(l) = anon_parts(a, e) {
+            return l.into_iter().all(|(s, e, prot)| super::zero_pages(s, e - s, prot));
+        }
         let ok = { let t = MAPS.lock().unwrap(); let mut at = a; for (_, m) in t.range(..=a).next_back().into_iter().chain(t.range(a + 1..e)) { if m.end <= at || !m.anon { break; } at = m.end; if at >= e { break; } } at >= e };
         ok && unsafe { libc::madvise(a as *mut _, n, libc::MADV_DONTNEED) == 0 }
     }
@@ -609,11 +810,41 @@ impl Fs for HostFs {
     fn go_on(&mut self, now: u64) { crate::cold::go_on(now) }
     fn squeeze(&mut self, most: u64) -> u64 { crate::cold::squeeze(most) }
     fn cool(&mut self, now: u64, round: u64, java: usize, rest: bool, most: u64) { if round == 0 { crate::cold::relax() } else if round == u64::MAX { crate::cold::frames() } else { crate::cold::step(now, round, java, rest, most) } }
-    fn mapped(&mut self, a: u64, n: usize) -> bool { let s = a & !4095; let e = (a + n as u64 + 4095) & !4095; let mut v = vec![0u8; ((e - s) / 4096) as usize]; unsafe { libc::mincore(s as *mut _, (e - s) as usize, v.as_mut_ptr()) == 0 } }
+    #[cfg(target_os = "linux")]
+    fn mapped(&mut self, a: u64, n: usize) -> bool { let s = a & !4095; let e = (a + n as u64 + 4095) & !4095; let mut v = vec![0u8; ((e - s) / 4096) as usize]; unsafe { libc::mincore(s as *mut libc::c_void, (e - s) as usize, v.as_mut_ptr() as *mut libc::c_char) == 0 } }
+    /// macOS: `mincore` knows whole pages of this computer only.
+    #[cfg(target_os = "macos")]
+    fn mapped(&mut self, a: u64, n: usize) -> bool { let w = (a as usize) & !16383; let z = up16(a as usize + n); let mut v = vec![0u8; (z - w) / 16384]; unsafe { libc::mincore(w as *mut libc::c_void, z - w, v.as_mut_ptr() as *mut libc::c_char) == 0 } }
     fn space(&self) -> (u64, u64) {
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         if CString::new(self.data.as_str()).map_or(true, |p| unsafe { libc::statvfs(p.as_ptr(), &mut s) } != 0) { return (6 << 30, 16 << 30); }
         ((s.f_bavail as u64 * s.f_frsize as u64).min(64 << 30), (s.f_blocks as u64 * s.f_frsize as u64).min(128 << 30))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl HostFs {
+    /// A mapping the guest asks for. The pages of this computer are 16 KiB and those of the guest
+    /// 4 KiB: no mapping of the system can follow it, so its memory is anonymous and open to this
+    /// program, and what the guest may do with each page and what a file gave to it is here.
+    fn mmap_soft(&mut self, a: u64, n: usize, prot: i32, flags: i32, h: Option<u32>, off: u64) -> Result<u64, i32> {
+        let fd = match h { Some(h) => self.fd(h)?, None => -1 };
+        let prot = prot & 3;
+        if let (3, 1, Some(h)) = (prot, flags & 3, h) { if let Some(Some(f)) = self.fds.get_mut(h as usize) { f.mapped = true; } }
+        if n == 0 { return Err(EINVAL); }
+        let len = up(n);
+        let fixed = flags & 0x10 != 0;
+        let (p, gone) = match fixed {
+            true => { let a = a as usize; if own(a, len) { (a, true) } else { (alloc_soft(len)?, false) } }
+            false => (alloc_soft(len)?, false),
+        };
+        // a fixed mapping starts new: what was there is gone, and a file gives what it has
+        if gone || h.is_some() { wipe(p, len); }
+        if h.is_some() { fill(fd, off, p, len); }
+        if gone { if prot != 0 && h.is_none() { enter(p, p + len); } if kept(p) { crate::cold::gone(p, len); } }
+        if kept(p) { crate::cold::guest(p, len, prot, h.is_some(), true); }
+        put(p, len, Some(M { end: 0, anon: true, clean: false, prot, private: flags & 1 == 0 }));
+        Ok(p as u64)
     }
 }
 

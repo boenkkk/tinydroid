@@ -190,10 +190,15 @@ fn leave(m: &mut Machine) {
 fn wrote() -> String { format!("written to the disk: {:.1} MB; only in RAM: {:.1} MB", os::written() as f64 / 1048576., disk::ram() as f64 / 1048576.) }
 #[cfg(windows)]
 const FIRST: &str = "  (nothing)        a window with the home screen; --offline: without network\n  --check [FILE]   try out whether everything works on this computer; what comes out is a text\n";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const FIRST: &str = "  (nothing)        a window with the home screen; --offline: without network\n";
+#[cfg(all(not(windows), not(target_os = "macos")))]
 const FIRST: &str = "  (nothing)        a window with the home screen, on the display that DISPLAY names; --offline: without network\n";
-const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
-  --app FILE       install an APK for this run (repeatable); APKs in storage/data/app stay.
+#[cfg(target_os = "macos")]
+const SERVE_HELP: &str = "";
+#[cfg(not(target_os = "macos"))]
+const SERVE_HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT\n";
+const HELP_BODY: &str = "  --app FILE       install an APK for this run (repeatable); APKs in storage/data/app stay.
                    An archive (.xapk .apks .apkm .apk+ .zip) is installed for good, a folder with base.apk and its parts is used where it is
   --net            let apps use the network of this computer
   --proxy URL      reach it through an HTTP proxy
@@ -210,16 +215,24 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --game           mode for games for whatever runs: no limit for memory, 60 frames per second; --no-game: never. Without either it is on for games
   --landscape      hold the device lying, for apps that do not mind
   --tv             a television: 1920x1080, a remote control (arrows, Enter, Esc) instead of fingers, and the pages that apps have for it
-  --link ADDRESS   from the browser of this computer: an address for an app that waits for one (always the last option)
-  --console        a shell of the device, for commands such as fps, rate, game, rotate, pm, am, input (help lists them)
-  --size WxH --dpi N --locale id-ID --565
-  --sys DIR --data DIR     system image and storage
-  --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
-                   What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
-  --log 2..7       least important message to print";
+  --androtify      set up Androtify (stream music to this computer)
+  --data DIR       where apps and their files are kept (default: ./data)
+  --data-size MB   how big the space for apps is (default: 2048; 64 or more)
+  --cold FILE      put the machine in a file so next time it starts in a moment
+  --verbose        say everything the program says
+  --mute           no sound; --record FILE: the sound in a file
+  --fingerprint F  the number the device says for itself
+  --quiet          only draw the screen
+  --script FILE    do the commands in this file instead of showing the screen
+  --raw            the picture and the fingers from the program, with no window
+  --print          show what the app prints
+  --dumpsys        what the system is doing as text
+  --screenshot FILE.png  save the screen as a picture and close
+  --version        show which version this is
+  --check [FILE]   try out whether everything works on this computer; what comes out is a text";
 struct Opt { /* a window of X11 (unix/screen.rs) */ screen: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// A number behind an option, or the program ends saying which option wanted one: a typo is no panic
-fn num<T: std::str::FromStr>(o: &str, v: &str) -> T { match v.parse() { Ok(n) => n, Err(_) => { eprintln!("{o} wants a number, not {v:?}\n{FIRST}{HELP}"); std::process::exit(2); } } }
+fn num<T: std::str::FromStr>(o: &str, v: &str) -> T { match v.parse() { Ok(n) => n, Err(_) => { eprintln!("{o} wants a number, not {v:?}\n{FIRST}{SERVE_HELP}{HELP_BODY}"); std::process::exit(2); } } }
 /// The kinds of --trace, by name
 fn traces(v: &str) -> u32 { v.split(',').map(|t| match t { "class" => T_CLASS, "call" => T_CALL, "exc" => T_EXC, "native" => T_NATIVE, "gc" => T_GC, "thread" => T_THREAD, "jni" => T_JNI, "svc" => T_SVC, "step" => T_STEP, "slow" => T_SLOW, _ => 0 }).fold(0, |x, y| x | y) }
 fn main() {
@@ -289,6 +302,7 @@ fn main() {
             "--net" => { o.cfg.net = true; i -= 1; }
             // (what an app under development or a test asks for; what the device says about itself is not to be chosen)
             "--prop" => { let (k, x) = v.split_once('=').unwrap_or((&v, "")); if !k.starts_with("debug.") && !k.starts_with("log.") { eprintln!("--prop sets debug.* and log.*, and nothing else"); std::process::exit(2); } o.cfg.props.push((k.into(), x.into())); }
+            #[cfg(not(target_os = "macos"))]
             "--serve" => o.serve = Some(num("--serve", &v)),
             "--fds" => o.fds = Some(v),
             "--proxy" => o.proxy = Some(v),
@@ -297,8 +311,8 @@ fn main() {
             "--stats" if cfg!(feature = "trace") => { o.stats = true; i -= 1; }
             "--trace" if cfg!(feature = "trace") => o.trace = traces(&v),
             "--raw" if cfg!(feature = "trace") => { raw = a[i - 1..].to_vec(); break; }
-            "--help" | "-h" => { println!("tinydroid [options] [app.apk]\n{FIRST}{HELP}"); return; }
-            s if s.starts_with("--") => { eprintln!("unknown option {s}\n{FIRST}{HELP}"); std::process::exit(2); }
+            "--help" | "-h" => { println!("tinydroid [options] [app.apk]\n{FIRST}{SERVE_HELP}{HELP_BODY}"); return; }
+            s if s.starts_with("--") => { eprintln!("unknown option {s}\n{FIRST}{SERVE_HELP}{HELP_BODY}"); std::process::exit(2); }
             s => { o.apk = s.into(); i -= 1; }
         }
     }
@@ -329,6 +343,20 @@ fn main() {
             if !os::screen::there() { eprintln!("There is no display for a window here (DISPLAY is not set). With --serve 8080 the screen is a page in the browser: http://localhost:8080/"); std::process::exit(2); }
             o.cfg.net = true;
             tinydroid_core::lang::speak(&language(&o));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The native window is the front: without --serve, an internal front starts on an ephemeral port, and the Swift window shows it.
+        if o.serve.is_none() && raw.is_empty() && !o.program && !a.iter().any(|x| x == "--script") {
+            if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
+                let port = l.local_addr().map_or(0, |a| a.port());
+                drop(l);
+                if port > 0 {
+                    o.serve = Some(port);
+                    if let Err(e) = os::window_mac::spawn(port) { eprintln!("{e}"); }
+                }
+            }
         }
     }
     if off { o.cfg.net = false; }
@@ -423,6 +451,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     if let Some(l) = &o.speaks { o.cfg.locale = l.clone(); }
     // the settings of the device can say so, too
     if chosen(&o.data, "safe=1") { disk::SAFE.store(true, std::sync::atomic::Ordering::Relaxed); }
+    if o.cfg.net { o.cfg.net = disk::text(format!("{}/network", o.data)).map_or(true, |s| s.trim() != "0"); }
     // (a program may start others)
     let _ = prog::WITH.set({
         let mut v: Vec<String> = [("--sys", &o.sys), ("--data", &o.data), ("--share", &o.share), ("--locale", o.speaks.as_ref().unwrap_or(&String::new()))].into_iter().filter(|x| !x.1.is_empty()).flat_map(|x| [x.0.to_string(), x.1.clone()]).collect();
@@ -459,7 +488,13 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     web::home(&o.data, o.cfg.locale.split(',').next().unwrap_or(""), if o.cfg.net { o.proxy.as_deref() } else { Some("") });
     let t0 = std::time::Instant::now() - std::time::Duration::from_secs_f64(o.age);
     let sound = std::rc::Rc::new(std::cell::RefCell::new(Sound::default()));
-    let page = match o.serve { Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => { println!("http://localhost:{p}/"); serve::Serve::new(p)? } }), None => None };
+    let page = match o.serve {
+        Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => { println!("http://localhost:{p}/"); serve::Serve::new(p)? } }),
+        #[cfg(target_os = "macos")]
+        None => o.fds.as_deref().and_then(serve::Serve::resume),
+        #[cfg(not(target_os = "macos"))]
+        None => None,
+    };
     let page = page.map(|mut w| -> std::rc::Rc<std::cell::RefCell<dyn serve::Front>> { w.data = o.data.clone(); w.size = (o.cfg.w, o.cfg.h); std::rc::Rc::new(std::cell::RefCell::new(w)) });
     #[cfg(target_os = "linux")]
     let page = page.or(screen.map(|s| -> std::rc::Rc<std::cell::RefCell<dyn serve::Front>> { std::rc::Rc::new(std::cell::RefCell::new(s.0)) }));
@@ -577,10 +612,16 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             if m.vm.exit_code.is_some() { become_("", "", t0.elapsed().as_secs_f64(), w.borrow_mut().keep(), &mut m, &mut adb, &mut talk); }
             w.borrow_mut().pump(&mut m);
             let to = w.borrow_mut().opened();
+            let net = w.borrow_mut().wants_net();
             // the window is closed: an app in front gets the time to save, as if somebody had pressed Home
             if w.borrow().gone() { return done(&mut m); }
             if w.borrow_mut().closing() { if guest.is_empty() || close.is_some() { return done(&mut m); } close = Some(std::time::Instant::now()); m.key(0, 3, 0); m.key(1, 3, 0); }
             if close.is_some_and(|c| c.elapsed().as_millis() > 2500) { return done(&mut m); }
+            if net {
+                let on = !o.cfg.net;
+                let _ = std::fs::write(format!("{}/network", o.data), if on { "1" } else { "0" });
+                become_(&guest, "", t0.elapsed().as_secs_f64(), w.borrow_mut().keep(), &mut m, &mut adb, &mut talk);
+            }
             if let Some(a) = to { become_(&a, "", t0.elapsed().as_secs_f64(), w.borrow_mut().keep(), &mut m, &mut adb, &mut talk); }
             { let mut s = sound.borrow_mut(); s.on = w.borrow().listening(); if s.pcm.len() >= 960 || !s.on { if s.on { w.borrow_mut().hear(&s.pcm); } s.pcm.clear(); } }
             let now = std::time::Instant::now();
@@ -867,8 +908,11 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             "cpu" => { prof::VM.store(&mut *m.vm, std::sync::atomic::Ordering::Relaxed); prof::cpu(w.get(1) == Some(&"on"), &std::env::var("TINYDROID_CPU").unwrap_or("/tmp/cpu.txt".into()), &|ip| { #[cfg(target_arch = "x86_64")] { tinydroid_core::dj::place(&m.vm, ip) } #[cfg(not(target_arch = "x86_64"))] { let _ = ip; None } }); if w.get(1) != Some(&"on") { prof::java(&|k| m.vm.mpretty(k), f(2).max(40.) as usize); } }
             #[cfg(unix)]
             "malloc" => {
+                #[cfg(target_os = "linux")] {
                 let show = |w: &str| { let i = unsafe { libc::mallinfo2() }; let st = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default(); let mut on = false; let mut r = 0u64; for l in st.lines() { if l.contains('-') && l.contains(" rw") { on = l.ends_with("[heap]"); } if on && l.starts_with("Rss:") { r += l.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap(); } } println!("{:7.3} malloc {w}: heap rss {} KiB; brk {} KiB, used {} KiB, free {} KiB; mapped {} KiB in {}", t0.elapsed().as_secs_f64(), r, i.arena >> 10, i.uordblks >> 10, i.fordblks >> 10, i.hblkhd >> 10, i.hblks); };
                 show("now"); if c.contains("trim") { unsafe { libc::malloc_trim(0); } show("trimmed"); }
+                }
+                #[cfg(target_os = "macos")] { let _ = (w, c); eprintln!("malloc stats are not available on macOS"); }
             }
             #[cfg(all(feature = "trace", unix))]
             "heap" => { println!("{:7.3} live allocations {} KiB", t0.elapsed().as_secs_f64(), prof::LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 10); if let Ok(p) = std::env::var("TINYDROID_HEAP") { prof::dump(&p); } }
