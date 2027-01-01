@@ -18,7 +18,7 @@ ok "an app that falls ends" "grep -q '^exit 10' $T/log && ! grep -q 'still there
 $B --sys $I --data $T/f --log 4 --open '/data/app/suite.apk intent:#Intent;component=id.tinydroid.suite/.Restart%24Leftover;end' --app target/suite.apk --script "wait 1500; key 3; wait 1000; app id.tinydroid.suite; wait 1500" > $T/log 2>&1
 ok "a page comes back with what can be read" "grep -q 'left: 5 false text \[1, two\] false false ends 13$' $T/log && ! grep -q '^ *[0-9.]* Crash' $T/log"
 $B --sys $I --data $T/g --log 4 --open '/data/app/suite.apk intent:#Intent;component=id.tinydroid.suite/.Restart%24Bottom;end' --app target/suite.apk --script "wait 1500; key 3; wait 1000; app id.tinydroid.suite; wait 1500" > $T/log 2>&1
-ok "and with it the page that is seen behind it" "[ \"\$(grep -oE '(below|above): .*' $T/log | paste -sd'|')\" = 'below: new|above: new|below: stopped|above: again|below: again' ]"
+ok "and with it the page that is seen behind it" "[ \"\$(grep -oE '(below|above): .*' $T/log | paste -sd'|' -)\" = 'below: new|above: new|below: stopped|above: again|below: again' ]"
 # an app that cannot live with what it has kept opens anew, once, and nobody is told that it has stopped
 $B --sys $I --data $T/h --log 4 --open '/data/app/suite.apk intent:#Intent;component=id.tinydroid.suite/.Restart%24Fails;end' --app target/suite.apk --script "wait 1500; key 3; wait 1000; app id.tinydroid.suite; wait 3000; say still there" > $T/log 2>&1
 ok "an app that falls when it is brought back opens anew" "[ \$(grep -c 'falls: again' $T/log) = 1 ] && [ \$(grep -c 'it opens anew' $T/log) = 1 ] && ! grep -q '^ *[0-9.]* Crash' $T/log && grep -q 'Open(\"/data/app/suite.apk\")' $T/log && grep -q 'still there' $T/log"
@@ -40,6 +40,9 @@ name() { $B --sys $I --data $T/i --log 4 --locale $1 --script "until tinydroid.h
 ok "the home screen names an app in the language of the device" "[ \"\$(name en-US), \$(name id-ID), \$(name en-US)\" = 'Hello Tinydroid, Salam Tinydroid, Hello Tinydroid' ]"
 $B --sys $I --data $T/i --log 4 --script "until tinydroid.home 20000; wait 500; app id.tinydroid.hello; until id.tinydroid.hello 20000" > $T/log 2>&1
 ok "it opens, whatever its file is called" "grep -q 'Drawn(\"id.tinydroid.hello' $T/log"
+# a newer file of an app takes the place of the one before. Who is on the way to that one at this moment gets to the app all the same
+mkdir -p $T/n/data/app; for i in old new; do cp $H $T/n/data/app/$i.apk; $B --sys $I --data $T/n --log 4 --script "until tinydroid.home 20000; wait 3000" > $T/log 2>&1; done; ok "a newer file takes the place of the one before" "[ \"\$(ls $T/n/data/app)\" = new.apk ]"
+$B --sys $I --data $T/n --log 4 --open /data/app/old.apk --script "until id.tinydroid 20000" > $T/log 2>&1; ok "and whoever wants that one gets to the app" "grep -q 'Drawn(\"id.tinydroid.hello' $T/log"
 # a name on the command line without a file is a mistake. If the file goes later (here a link that leads nowhere), nobody looks for it again and again
 timeout 20 $B --sys $I --data $T/l target/nowhere.apk --script "wait 500" > $T/log 2>&1; C=$?
 ok "a file that is not there" "[ $C = 2 ] && grep -qx 'There is no file target/nowhere.apk.' $T/log && [ ! -e $T/l ]"

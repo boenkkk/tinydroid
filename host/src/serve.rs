@@ -46,22 +46,20 @@ pub trait Front {
     fn closing(&mut self) -> bool { false }
     /// It is not there any more, and will not come back.
     fn gone(&self) -> bool { false }
-    /// Somebody asked to toggle network.
-    fn wants_net(&mut self) -> bool { false }
 }
 /// `data`: the storage folder, for files that are dropped on the page. `open`: an app that came that way.
-pub struct Serve { l: TcpListener, c: Option<Client>, pub data: String, pub open: Option<String>, pub size: (i32, i32), pub net_toggle: bool, internal: bool, quit: bool }
+pub struct Serve { l: TcpListener, c: Option<Client>, pub data: String, pub open: Option<String>, pub size: (i32, i32) }
 /// A file on its way in: what is there so far, where it goes, and how many bytes are missing
 struct Gift { f: std::fs::File, part: String, dir: String, name: String, left: u64 }
 /// `busy`: so many parts of the picture are on their way to the window; `new`: it has not got any yet; `held`: the keys that are down there;
 /// `long`: what has come of a message that is in pieces
-struct Client { long: (u8, Vec<u8>), gift: Option<Gift>, s: TcpStream, up: bool, sound: bool, inp: Vec<u8>, out: Vec<u8>, busy: u32, new: bool, held: Vec<i32> }
+struct Client { #[cfg(target_os = "macos")] frame: Option<crate::os::frame::Frame>, literal: bool, long: (u8, Vec<u8>), gift: Option<Gift>, s: TcpStream, up: bool, sound: bool, inp: Vec<u8>, out: Vec<u8>, busy: u32, new: bool, held: Vec<i32> }
 /// So long can a message from the page be. Files come in pieces of 32 KiB, so this is for texts.
 const MOST: usize = 16 << 20;
 fn sha1(d: &[u8]) -> Vec<u8> { let mut h = tinydroid_core::crypto::Hash::new(tinydroid_core::crypto::SHA1); h.update(d); h.finish() }
 fn b64(d: &[u8]) -> String { let a = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; d.chunks(3).map(|c| { let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32; (0..4).map(|i| if i <= c.len() { a[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' }).collect::<String>() }).collect() }
 impl Client {
-    fn new(s: TcpStream, up: bool) -> Client { let _ = s.set_nonblocking(true); let _ = s.set_nodelay(true); Client { long: (0, vec![]), gift: None, s, up, sound: false, inp: vec![], out: vec![], busy: 0, new: true, held: vec![] } }
+    fn new(s: TcpStream, up: bool) -> Client { let _ = s.set_nonblocking(true); let _ = s.set_nodelay(true); Client { #[cfg(target_os = "macos")] frame: None, literal: std::env::var_os("TINYDROID_LITERAL_ROWS").is_some(), long: (0, vec![]), gift: None, s, up, sound: false, inp: vec![], out: vec![], busy: 0, new: true, held: vec![] } }
     fn send(&mut self, op: u8, d: &[u8]) { self.piece(op, d, true) }
     /// A message can come in pieces: the first one says what it is, the others are 0.
     fn piece(&mut self, op: u8, d: &[u8], last: bool) {
@@ -90,9 +88,11 @@ impl Client {
         if local && q.starts_with("GET /ws ") && get("Origin") == format!("http://{host}") {
             let k = b64(&sha1(format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", get("Sec-WebSocket-Key")).as_bytes()));
             self.out.extend(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {k}\r\n\r\n").bytes());
+            #[cfg(target_os = "macos")]
+            if get("X-TinyDroid-Frame") == "1" { self.frame = crate::os::frame::Frame::open(); }
             self.up = true;
         } else {
-            let (st, b) = if local && q.starts_with("GET / ") { ("200 OK", lang::page(include_str!("serve.html"))) } else { ("404 Not Found", String::new()) };
+            let (st, b) = if local && q.starts_with("GET / ") { ("200 OK", lang::page(include_str!("serve.html")).replace("/* gamepad */", include_str!("../../web/www/gamepad.js"))) } else { ("404 Not Found", String::new()) };
             self.out.extend(format!("HTTP/1.1 {st}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n{b}", b.len()).bytes());
         }
         true
@@ -106,7 +106,8 @@ impl Client {
             // nobody writes that much: rather the connection ends than the memory
             if n > (MOST - self.long.1.len()) as u64 { return Some((8, vec![])); }
             let n = n as usize;
-            if b[1] & 128 == 0 || b.len() < h + 4 + n { return None; }
+            if b[1] & 128 == 0 { return Some((8, vec![])); } // a frame without a mask can never be read; end it as a close does, so held keys are released
+            if b.len() < h + 4 + n { return None; }
             let k: [u8; 4] = b[h..h + 4].try_into().unwrap();
             let (op, last) = (b[0] & 15, b[0] & 128 != 0);
             let d: Vec<u8> = b[h + 4..h + 4 + n].iter().enumerate().map(|(i, x)| x ^ k[i % 4]).collect();
@@ -152,19 +153,26 @@ pub fn take(data: &str, path: &str) -> Option<(String, bool)> {
     g.done()
 }
 impl Serve {
-    pub fn new(port: u16) -> Result<Serve, String> { let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))?; Self::bound(l) }
-    pub fn bound(l: TcpListener) -> Result<Serve, String> { let _ = l.set_nonblocking(true); Ok(Serve { l, c: None, data: String::new(), open: None, size: (0, 0), net_toggle: false, internal: false, quit: false }) }
-    /// The single native window owns this device: when it goes, so does the host.
-    pub fn internal(mut self) -> Self { self.internal = true; self }
-    pub fn resume(s: &str) -> Option<Serve> { let v: Vec<&str> = s.split(',').collect(); unsafe { let l: TcpListener = back(v.first()?)?; let _ = l.set_nonblocking(true); crate::os::sock::alone(raw(&l)); Some(Serve { data: String::new(), open: None, size: (0, 0), net_toggle: false, internal: false, quit: false, l, c: v.get(1).and_then(|f| back(f)).map(|f| { crate::os::sock::alone(raw(&f)); let mut c = Client::new(f, true); c.sound = v.get(2) == Some(&"1"); c }) }) } }
+    pub fn new(port: u16) -> Result<Serve, String> { let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))?; let _ = l.set_nonblocking(true); Ok(Serve { l, c: None, data: String::new(), open: None, size: (0, 0) }) }
+    pub fn resume(s: &str) -> Option<Serve> { let v: Vec<&str> = s.split(',').collect(); unsafe { let l: TcpListener = back(v.first()?)?; let _ = l.set_nonblocking(true); crate::os::sock::alone(raw(&l)); Some(Serve { data: String::new(), open: None, size: (0, 0), l, c: v.get(1).and_then(|f| back(f)).map(|f| { crate::os::sock::alone(raw(&f)); let mut c = Client::new(f, true); c.sound = v.get(2) == Some(&"1"); #[cfg(target_os = "macos")] if v.get(3) == Some(&"shm") { c.frame = crate::os::frame::Frame::open(); } c }) }) } }
     /// The page is gone, or another one takes its place: nobody says any more that a key comes up there.
-    fn part(&mut self, m: &mut Machine) { for k in self.c.take().map_or(vec![], |c| c.held) { m.key(1, k, 0); } }
+    fn part(&mut self, m: &mut Machine) {
+        if let Some(c) = self.c.take() {
+            for k in c.held { m.key(1, k, 0); }
+            m.key(1, tinydroid_core::keymap::PAD.end, 0); // a swipe can outlast the button
+        }
+    }
 }
 impl Front for Serve {
     /// Descriptors for `resume`, which keep the window connected over the change to another app.
-    fn keep(&mut self) -> Option<String> { let f = |s: Sock| { crate::os::inherit(s); s.to_string() }; let mut s = f(raw(&self.l)); if let Some(c) = &self.c { if c.up && c.out.is_empty() { s += &format!(",{},{}", f(raw(&c.s)), c.sound as i32); } } Some(s) }
+    fn keep(&mut self) -> Option<String> { let f = |s: Sock| { crate::os::inherit(s); s.to_string() }; let mut s = f(raw(&self.l)); if let Some(c) = &self.c { if c.up && c.out.is_empty() { s += &format!(",{},{}", f(raw(&c.s)), c.sound as i32); #[cfg(target_os = "macos")] if c.frame.is_some() { s += ",shm"; } } } Some(s) }
     fn opened(&mut self) -> Option<String> { self.open.take() }
-    fn wants_net(&mut self) -> bool { std::mem::take(&mut self.net_toggle) }
+    /// The window of a Mac has a dialog for files, and sends what somebody chooses there as the page sends what is dropped on it. A page may open none without a click of its own.
+    fn pick(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(c) = self.c.as_mut().filter(|c| c.up && c.frame.is_some()) { c.send(1, b"pick"); return c.flow(); }
+        false
+    }
     fn turned(&mut self, w: i32, h: i32) { self.size = (w, h); }
     /// Sleep until something happens on a socket, at most `ns`.
     fn sleep(&self, ns: u64, more: Vec<(crate::os::sock::Sock, bool)>) {
@@ -180,7 +188,6 @@ impl Front for Serve {
     fn hear(&mut self, pcm: &[i16]) {
         if let Some(c) = &mut self.c { if c.out.len() < 400_000 { let mut o = vec![0u8; 4]; o.extend(pcm.iter().flat_map(|v| v.to_le_bytes())); c.send(2, &o); c.flow(); } }
     }
-    fn closing(&mut self) -> bool { std::mem::take(&mut self.quit) }
     /// Input in, pixels out.
     fn pump(&mut self, m: &mut Machine) {
         while crate::os::sock::knock(raw(&self.l)) {
@@ -209,7 +216,7 @@ impl Front for Serve {
             match (w[0], v.len()) {
                 ("file", _) => { let (n, name) = w.get(1).and_then(|x| x.split_once(' ')).unwrap_or(("", "")); c.gift = n.parse().ok().and_then(|n| Gift::new(&self.data, n, name)); }
                 ("done", _) => { let r = c.gift.take().and_then(|g| g.done()); match r { Some((n, true)) => self.open = Some(format!("/data/app/{n}")), r => { tinydroid_core::fw::sysui::toast(&mut m.vm, &r.map_or(tr!("The file can't be copied").into(), |x| tr!("Copied to Downloads: {0}", x.0)), 5000); } } }
-                ("ok", _) => c.busy = c.busy.saturating_sub(1), ("quit", _) if self.internal => self.quit = true, ("sound", _) => c.sound = true, ("turn", _) => m.turn(""), ("meter", _) => m.tell("Ltinydroid/Prefs;", "meter(Ljava/lang/String;)V", ""), ("fps", 1) => m.fps(v[0] as u32), ("t", 3) => m.touch(v[0] as i32, v[1], v[2]), ("w", 5) => m.wheel(v[0], v[1], v[2], v[3], v[4] != 0.), ("k", 3) => { let k = v[1] as i32; c.held.retain(|h| *h != k); if v[0] == 0. { c.held.push(k); } m.key(v[0] as i32, k, v[2] as i32); } ("x", _) => m.text(w.get(1).unwrap_or(&"")), ("c", _) => m.compose(w.get(1).unwrap_or(&"")), ("net", _) => self.net_toggle = true, _ => {} }
+                ("ok", _) => c.busy = c.busy.saturating_sub(1), ("sound", _) => c.sound = true, ("turn", _) => m.turn(""), ("meter", _) => m.tell("Ltinydroid/Prefs;", "meter(Ljava/lang/String;)V", ""), ("fps", 1) => m.fps(v[0] as u32), ("t", 3) => m.touch(v[0] as i32, v[1], v[2]), ("w", 5) => m.wheel(v[0], v[1], v[2], v[3], v[4] != 0.), ("k", 3) => { let k = v[1] as i32; if !tinydroid_core::keymap::PAD.contains(&k) { c.held.retain(|h| *h != k); if v[0] == 0. { c.held.push(k); } } m.key(v[0] as i32, k, v[2] as i32); } ("x", _) => m.text(w.get(1).unwrap_or(&"")), ("c", _) => m.compose(w.get(1).unwrap_or(&"")), _ => {} }
         }
         if !ok { self.part(m); }
     }
@@ -221,20 +228,42 @@ impl Front for Serve {
         let c = match &mut self.c { Some(c) => c, None => return };
         let w = part.w() as usize;
         let short = stride < w * 4;
+        #[cfg(target_os = "macos")]
+        if c.frame.as_mut().is_some_and(|frame| frame.write(screen, part, px, stride)) {
+            if part.b == all.b {
+                let mut header = [0u8; 12];
+                for (b, v) in header.chunks_exact_mut(2).zip([screen.0, screen.1, all.l, all.t, all.w(), all.h()]) { b.copy_from_slice(&(v as u16).to_le_bytes()); }
+                c.send(2, &header);
+                c.busy += 1;
+                c.flow();
+            }
+            return;
+        }
         let mut o: Vec<u8> = Vec::with_capacity(64 << 10);
         if part.t == all.t { for v in [screen.0, screen.1, all.l, all.t, all.w(), all.h()] { o.extend((v as u16).to_le_bytes()); } }
-        let mut row = vec![0u32; w];
-        for l in px.chunks_exact(stride) {
-            for (x, v) in row.iter_mut().enumerate() { *v = if short { tinydroid_core::gfx::paint::from565(l[x * 2] as u32 | (l[x * 2 + 1] as u32) << 8) } else { u32::from_le_bytes(l[x * 4..x * 4 + 4].try_into().unwrap()) | 0xff00_0000 }; }
-            let mut i = 0;
-            while i < row.len() {
-                let run = |i: usize| row[i..].iter().take_while(|v| **v == row[i]).count();
-                let k = run(i);
-                if k >= 3 { o.extend((k as u32).to_le_bytes()); o.extend(row[i].to_le_bytes()); i += k; continue; }
-                let a = i;
-                while i < row.len() && i - a < 0xffff { let k = run(i); if k >= 3 { break; } i += k; }
-                o.extend((0x8000_0000 | (i - a) as u32).to_le_bytes());
-                for v in &row[a..i] { o.extend(v.to_le_bytes()); }
+        // Local windows can use one literal run per row without scanning for repeated colours.
+        if c.literal && !short && w <= 0xffff {
+            o.reserve((w * 4 + 4) * (px.len() / stride));
+            for l in px.chunks_exact(stride) {
+                o.extend_from_slice(&(0x8000_0000 | w as u32).to_le_bytes());
+                let start = o.len();
+                o.extend_from_slice(&l[..w * 4]);
+                for pixel in o[start..].chunks_exact_mut(4) { pixel[3] = 255; }
+            }
+        } else {
+            let mut row = vec![0u32; w];
+            for l in px.chunks_exact(stride) {
+                for (x, v) in row.iter_mut().enumerate() { *v = if short { tinydroid_core::gfx::paint::from565(l[x * 2] as u32 | (l[x * 2 + 1] as u32) << 8) } else { u32::from_le_bytes(l[x * 4..x * 4 + 4].try_into().unwrap()) | 0xff00_0000 }; }
+                let mut i = 0;
+                while i < row.len() {
+                    let run = |i: usize| row[i..].iter().take_while(|v| **v == row[i]).count();
+                    let k = run(i);
+                    if k >= 3 { o.extend((k as u32).to_le_bytes()); o.extend(row[i].to_le_bytes()); i += k; continue; }
+                    let a = i;
+                    while i < row.len() && i - a < 0xffff { let k = run(i); if k >= 3 { break; } i += k; }
+                    o.extend((0x8000_0000 | (i - a) as u32).to_le_bytes());
+                    for v in &row[a..i] { o.extend(v.to_le_bytes()); }
+                }
             }
         }
         c.piece(if part.t == all.t { 2 } else { 0 }, &o, part.b == all.b);
@@ -249,6 +278,28 @@ impl Front for Serve {
 mod tests {
     use super::*;
     fn client() -> Client { let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(); Client::new(TcpStream::connect(l.local_addr().unwrap()).unwrap(), true) }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_window_is_asked_for_a_file() {
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
+        let mut s = Serve::new(0).unwrap();
+        assert!(!s.pick(), "nobody is there");
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        s.c = Some(Client::new(TcpStream::connect(l.local_addr().unwrap()).unwrap(), true));
+        let mut page = l.accept().unwrap().0;
+        assert!(!s.pick(), "a page");
+        let p = std::env::temp_dir().join(format!("tinydroid-frame-{}", std::process::id()));
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p).unwrap().set_len(16 << 20).unwrap();
+        std::env::set_var("TINYDROID_FRAME", &p);
+        s.c.as_mut().unwrap().frame = crate::os::frame::Frame::open();
+        std::env::remove_var("TINYDROID_FRAME");
+        std::fs::remove_file(&p).unwrap();
+        assert!(s.pick(), "the window");
+        let mut b = [0; 6];
+        page.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        page.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"\x81\x04pick");
+    }
     /// A piece of a message as a browser sends it
     fn piece(op: u8, last: bool, d: &[u8]) -> Vec<u8> {
         let mut o = vec![if last { 0x80 } else { 0 } | op];
@@ -281,6 +332,24 @@ mod tests {
         assert_eq!(c.next(), Some((1, b"x one two three".to_vec())));
         assert_eq!(c.next(), Some((2, b"z".to_vec())));
         assert_eq!(c.next(), None);
+    }
+    #[test]
+    fn ping_and_pong() {
+        let mut c = client();
+        c.inp = piece(9, true, b"abc");
+        let (op, d) = c.next().unwrap();
+        assert_eq!((op, d.as_slice()), (9, b"abc".as_slice()));
+        c.send(10, &d);
+        assert_eq!(c.out, [0x8a, 3, b'a', b'b', b'c']);
+    }
+    #[test]
+    fn frame_without_mask() {
+        let mut c = client();
+        // complete, and not all of it there yet: both end the connection
+        c.inp = vec![0x81, 3, b'a', b'b', b'c', 0];
+        assert_eq!(c.next(), Some((8, vec![])));
+        c.inp = vec![0x81, 10, b'a', b'b', b'c', b'd'];
+        assert_eq!(c.next(), Some((8, vec![])));
     }
     #[test]
     fn too_long() {

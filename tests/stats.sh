@@ -64,9 +64,15 @@ T, ID, V, n, what = sys.argv[1:]
 got = [json.loads(l) for l in open(T + '/got')]; path, head, m = got[int(n)]; first, *crash = m['batch']
 def clean(s, n): return ' '.join(re.sub(r'[^A-Za-z0-9._$:<>+-]', ' ', s).split())[:n].strip()
 def line(f, k): return next(l[len(k):].strip(' \t:"\n') for l in open(f) if l.startswith(k))
-# this computer, and what is in every event
-PC = {'os': line('/etc/os-release', 'ID=') + ' ' + line('/etc/os-release', 'VERSION_ID='), 'pc_ram_gb': round(int(line('/proc/meminfo', 'MemTotal').split()[0]) / (1 << 20)), 'cpu': clean(line('/proc/cpuinfo', 'model name'), 64), 'threads': os.cpu_count(), 'arch': os.uname().machine}
-ALL = {'version': V, 'system': 'linux', '$ip': '0.0.0.0', '$geoip_disable': True}
+# this computer, and what is in every event. (Processors for ARM64 do not say a name)
+ARM = os.uname().machine in ('aarch64', 'arm64')
+MAC = sys.platform == 'darwin'
+if MAC:
+    import subprocess
+    said = lambda k: subprocess.check_output(['/usr/sbin/sysctl', '-n', k], text=True).strip()
+    PC = {'os': 'macOS ' + said('kern.osproductversion'), 'pc_ram_gb': round(int(said('hw.memsize')) / (1 << 30)), 'cpu': '' if ARM else clean(said('machdep.cpu.brand_string'), 64), 'threads': os.cpu_count(), 'arch': 'arm64' if ARM else 'x86_64'}
+else: PC = {'os': line('/etc/os-release', 'ID=') + ' ' + line('/etc/os-release', 'VERSION_ID='), 'pc_ram_gb': round(int(line('/proc/meminfo', 'MemTotal').split()[0]) / (1 << 20)), 'cpu': '' if ARM else clean(line('/proc/cpuinfo', 'model name'), 64), 'threads': os.cpu_count(), 'arch': 'arm64' if ARM else os.uname().machine}
+ALL = {'version': V, 'system': 'macos' if MAC else 'linux', '$ip': '0.0.0.0', '$geoip_disable': True}
 def ms(e): return int(e['uuid'].replace('-', '')[:12], 16)
 def noon_of(day): return time.strftime('%Y-%m-%dT12:00:00Z', time.gmtime(day * 86400))
 def message():
@@ -155,8 +161,8 @@ rows() { home "wait 300; tap 276 693; wait 700; $1" --size 720x8000; }
 rows views; ROW=$(at '(Send statistics)') LINK=$(at 'What is sent, and how'); rows "tap $LINK; tap $ROW; wait 300"; ok "the settings have the link" "url"
 ok "off there, and what waits is gone" "[ \"\$(grep ^stats $P)\" = stats=0 ] && [ ! -e $TALLY ]"
 rows "tap $ROW; wait 300"; ok "on again there, with another number" "grep -qxE 'stats=[0-9a-f-]{36}' $P && ! grep -q $ID $P && grep -qx stats-told=2 $P"
-# ---- the Windows program, if it and Wine are here: a process that breaks leaves the last word to the one after it ----
-. tools/dev/env.sh; [ -f "$EXE" ] && [ -d "$WSYS/system" ] && command -v "$WINE" > /dev/null || { echo "no Windows program, no image for it or no Wine here: not tried under Wine"; EXE=; }
+# ---- the Windows program, on GitHub's computers, if it and Wine are there: a process that breaks leaves the last word to the one after it ----
+. tools/dev/env.sh; [ "$GITHUB_ACTIONS" ] && [ -f "$EXE" ] && [ -d "$WSYS/system" ] && command -v "$WINE" > /dev/null || { echo "not a computer of GitHub, or no Windows program, no image for it or no Wine here: not tried under Wine"; EXE=; }
 if [ -n "$EXE" ]; then
   export DISPLAY=${DISPLAY:-:77} TINYDROID_GL=cpu; mkdir -p $T/w/data/app $T/w/data/system; cp $T/d/data/app/crash.apk $T/w/data/app/; printf "stats=$ID\nstats-told=2\n" > $T/w/data/system/prefs
   # breaks once in this way, and is there again

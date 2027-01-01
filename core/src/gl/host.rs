@@ -92,9 +92,9 @@ own! {
     glShaderSource(s: u32, n: i32, p: *const *const c_char, l: *const i32); glGetShaderiv(s: u32, e: u32, p: *mut i32); glGetShaderInfoLog(s: u32, n: i32, l: *mut i32, p: *mut u8); glLinkProgram(p: u32); glGetProgramiv(p: u32, e: u32, v: *mut i32); glGetProgramInfoLog(s: u32, n: i32, l: *mut i32, p: *mut u8); glGetAttachedShaders(p: u32, n: i32, c: *mut i32, s: *mut u32); glGetUniformLocation(p: u32, n: *const c_char) -> i32; glGetUniformiv(p: u32, l: i32, v: *mut i32);
     glCreateShader(k: u32) -> u32; glCompileShader(s: u32); glDeleteShader(s: u32); glCreateProgram() -> u32; glAttachShader(p: u32, s: u32); glUseProgram(p: u32); glUniform4f(l: i32, x: f32, y: f32, z: f32, w: f32); glDrawArrays(k: u32, a: i32, n: i32); glBlendFunc(s: u32, d: u32); glGenTextures(n: i32, p: *mut u32);
 }
-/// One function of the application's: where the driver has it, which of its arguments are floats, and what we do instead
+/// One function of the application's: where the driver has it, which of its arguments are floats, how many numbers of 32 bits share the stack, and what we do instead
 #[derive(Clone, Copy)]
-struct Entry { at: usize, fl: u16, own: Option<api::Fun> }
+struct Entry { at: usize, fl: u16, narrow: u8, own: Option<api::Fun> }
 struct Card { drv: Box<dyn Driver>, cur: u64, /* the function that runs */ k: usize, f: Vec<Entry>, o: Own, es: bool, ver: (i32, i32), name: String, /* so much of it is the card alone */ short: usize, exts: String, packed: Vec<i32>, bgra: bool, astc: bool, lag: Lag }
 /// Does the card keep up? When a picture comes it is asked whether it is done with the one before the last (the last one may still be on its way through the driver although nobody is
 /// too slow): the fences of both, the context that they belong to, whether showing the last one took long, how often it was asked, and how often it was not done; both
@@ -113,9 +113,23 @@ fn floats(n: &str) -> u16 {
         _ => { let (b, first) = if let Some(b) = n.strip_prefix("glProgramUniform") { (b, 2) } else if let Some(b) = n.strip_prefix("glUniform") { (b, 1) } else if let Some(b) = n.strip_prefix("glVertexAttrib") { (b, 1) } else { return 0 }; match b { "1f" => 1 << first, "2f" => 3 << first, "3f" => 7 << first, "4f" => 15 << first, _ => 0 } }
     }
 }
+/// How many numbers of 32 bits follow the eighth argument, if there is more than one: a single one lies in the same place everywhere
+fn narrow(n: &str) -> u8 { match n { "glBlitFramebuffer" | "glTexSubImage3D" | "glCompressedTexSubImage3D" => 2, "glCopyImageSubData" => 7, _ => 0 } }
 /// Numbers and floats go separate ways here, as on the processors of phones.
 #[cfg(not(windows))]
-unsafe fn raw(e: &Entry, a: &A) -> u64 { let (i, f) = (&a.i, &a.f); std::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, f32, f32, f32, f32, f32, f32, f32, f32) -> u64>(e.at)(i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7], i[8], i[9], i[10], i[11], i[12], i[13], i[14], i[15], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]) }
+unsafe fn raw(e: &Entry, a: &A) -> u64 {
+    let (mut i, f) = (&a.i, &a.f);
+    let mut b;
+    // on the stack, Apple's ARM64 gives each argument only the bytes that its type has, so two numbers of 32 bits share the place of one address, and an address after them moves up
+    if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) && e.narrow > 0 {
+        let (n, half) = (e.narrow as usize, e.narrow.div_ceil(2) as usize);
+        b = a.i;
+        for k in 0..half { b[8 + k] = a.i[8 + k * 2] & 0xffff_ffff | a.i[9 + k * 2] << 32; }
+        b[8 + half] = a.i[8 + n];
+        i = &b;
+    }
+    std::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, f32, f32, f32, f32, f32, f32, f32, f32) -> u64>(e.at)(i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7], i[8], i[9], i[10], i[11], i[12], i[13], i[14], i[15], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])
+}
 /// On Windows each argument has its place, and the first four of them have a register of either kind.
 #[cfg(windows)]
 unsafe fn raw(e: &Entry, a: &A) -> u64 {
@@ -146,10 +160,10 @@ impl Card {
         let mut f = vec![];
         let mut k = 0;
         while let Some((n, ours)) = api::fun(k) {
-            let own = [OWN, KINDS, DRAWS_, OBJECTS].into_iter().flatten().find(|x| x.0 == n).map(|x| x.1);
+            let own = [OWN, KINDS, DRAWS_, FILLS, OBJECTS].into_iter().flatten().find(|x| x.0 == n).map(|x| x.1);
             // what only OpenGL ES 1 has, and notes for tools: answered here
             let own = if k >= api::API.len() || n.contains("Debug") || n.contains("Label") || n.contains("Marker") { Some(ours) } else { own };
-            f.push(Entry { at: if own.is_some() && k >= api::API.len() { 0 } else { find(n) }, fl: floats(n), own });
+            f.push(Entry { at: if own.is_some() && k >= api::API.len() { 0 } else { find(n) }, fl: floats(n), narrow: narrow(n), own });
             k += 1;
         }
         let mut c = Card { drv, cur: h, k: 0, f, o, es, ver: (0, 0), name: String::new(), short: 0, exts: String::new(), packed: vec![], bgra: true, astc: true, lag: Lag::default() };
@@ -256,7 +270,7 @@ pub fn join(c: &mut Context, share: Option<&Context>, get: impl FnOnce() -> Resu
 
 // ---- surfaces ----
 /// Memory of a surface on the card
-pub struct Back { g: Rc<Group>, col: u32, deep: u32, tag: Rc<Cell<()>> }
+pub struct Back { g: Rc<Group>, col: u32, deep: u32, tag: Rc<Cell<()>>, /* a picture has been begun in it */ pub used: bool }
 impl Drop for Back { fn drop(&mut self) { if self.g.enter().is_some() { let n = [self.col, self.deep]; card().glDeleteRenderbuffers(if self.deep != 0 { 2 } else { 1 }, n.as_ptr()); } } }
 /// Without alpha a surface counts as opaque, also when colours are mixed with what is there.
 fn shade(q: &Surface) -> u32 { if q.f.alpha() { 0x8058 } else { 0x8051 } }
@@ -270,7 +284,7 @@ fn zero(c: &mut Context, s: &SurfaceRc) -> u32 {
         q.card = None;
         d.now(g.h);
         let col = memory(shade(q), q.w, q.h);
-        q.card = Some(Back { g: g.g.clone(), col, deep: if q.z || q.st { memory(0x88f0, q.w, q.h) } else { 0 }, tag: Rc::new(Cell::new(())) });
+        q.card = Some(Back { g: g.g.clone(), col, deep: if q.z || q.st { memory(0x88f0, q.w, q.h) } else { 0 }, tag: Rc::new(Cell::new(())), used: false });
     }
     let b = q.card.as_ref().unwrap();
     d.now(g.h);
@@ -425,6 +439,7 @@ pub fn swap(c: &mut Context, s: &SurfaceRc, win: bool) -> Shown {
     let (q, s_) = (surf(s), s);
     q.frames += 1;
     let f = zero(c, s);
+    q.card.as_mut().unwrap().used = false;
     let g = c.gpu.as_ref().unwrap();
     let d = card();
     d.now(g.h);
@@ -561,9 +576,14 @@ fn kind(c: &mut Context, a: &A) -> u64 {
     aside(c, |c| pass(c, &b))
 }
 macro_rules! kinds { ($($n:literal),*) => { [$(($n, |c: &mut Context, a: &A| kind(c, a))),*] } }
+/// The driver does not say whether something was drawn, but a window may only get another size between two pictures: so whatever draws into it says it here.
+fn begin(c: &Context) { if c.fd == 0 { if let Some(b) = c.draw.as_ref().and_then(|s| surf(s).card.as_mut()) { b.used = true; } } }
+fn fill(c: &mut Context, a: &A) -> u64 { begin(c); pass(c, a) }
+macro_rules! fills { ($($n:literal),*) => { [$(($n, |c: &mut Context, a: &A| fill(c, a))),*] } }
 /// Draw calls: units that the program looks for videos in get them for this moment.
 fn drawn(c: &mut Context, a: &A) -> u64 {
     c.draws += 1;
+    begin(c);
     // to see what everything but drawing takes: TINYDROID_GL=nodraw
     if env().4 { return 0; }
     if !c.gpu.as_ref().unwrap().video { return pass(c, a); }
@@ -696,7 +716,8 @@ fn lose(c: &mut Context, a: &A) -> u64 {
 }
 type Named = (&'static str, api::Fun);
 static KINDS: &[Named] = &kinds!["glTexParameterf", "glTexParameteri", "glTexParameterfv", "glTexParameteriv", "glGetTexParameteriv", "glGetTexParameterfv", "glGenerateMipmap", "glGetTexLevelParameteriv", "glGetTexLevelParameterfv", "glCopyTexSubImage2D"];
-static DRAWS_: &[Named] = &draws!["glDrawArrays", "glDrawElements", "glDrawRangeElements", "glDrawArraysInstanced", "glDrawElementsInstanced", "glDrawElementsBaseVertex", "glDrawRangeElementsBaseVertex", "glDrawElementsInstancedBaseVertex", "glMultiDrawArraysEXT", "glMultiDrawElementsEXT", "glDrawArraysIndirect", "glDrawElementsIndirect"];
+static DRAWS_: &[Named] = &draws!["glDrawArrays", "glDrawElements", "glDrawRangeElements", "glDrawArraysInstanced", "glDrawElementsInstanced", "glDrawElementsBaseVertex", "glDrawRangeElementsBaseVertex", "glDrawElementsInstancedBaseVertex", "glMultiDrawArraysEXT", "glMultiDrawElementsEXT", "glDrawArraysIndirect", "glDrawElementsIndirect", "glDrawArraysInstancedBaseInstanceEXT", "glDrawElementsInstancedBaseInstanceEXT", "glDrawElementsInstancedBaseVertexBaseInstanceEXT"];
+static FILLS: &[Named] = &fills!["glClear", "glClearBufferfv", "glClearBufferiv", "glClearBufferuiv", "glClearBufferfi", "glBlitFramebuffer"];
 static OBJECTS: &[Named] = &objects!["glFramebufferTexture2D", "glFramebufferTexture2DMultisampleEXT", "glFramebufferTextureLayer", "glFramebufferRenderbuffer", "glFramebufferTexture", "glFramebufferParameteri"];
 static OWN: &[Named] = &[
     ("glGetError", |c, _| { let e = std::mem::take(&mut c.err); if e != 0 { e as u64 } else { card().glGetError() as u64 } }),
@@ -765,5 +786,29 @@ static OWN: &[Named] = &[
     ("glDeleteShader", |c, a| pass(c, a)),
     ("glGetActiveUniform", |c, a| { let r = pass(c, a); if let Some(l) = c.gpu.as_ref().unwrap().g.pr.borrow().get(&a.u(0)) { if a.p(6) >= 4096 && a.n(2) > 0 { let n = unsafe { CStr::from_ptr(a.p(6) as usize as *const c_char) }.to_string_lossy(); if l.iter().any(|l| l.0 == n) { w32(a.p(5), 0, 0x8d66); } } } r }),
     ("glGetProgramiv", |c, a| { if matches!(a.u(1), 0x8741) { w32(a.p(2), 0, 0); return 0; } pass(c, a) }), ("glGetProgramBinary", |c, _| c.fail(INVALID_OPERATION)), ("glShaderBinary", |c, _| c.fail(INVALID_ENUM)), ("glProgramParameteri", |c, a| if a.u(1) == 0x8257 { 0 } else { pass(c, a) }),
-    ("glGetFixedv", |c, _| c.fail(INVALID_ENUM)), ("glClear", |c, a| pass(c, a)), ("glMaxShaderCompilerThreadsKHR", |_, _| 0),
+    ("glGetFixedv", |c, _| c.fail(INVALID_ENUM)), ("glMaxShaderCompilerThreadsKHR", |_, _| 0),
 ];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    thread_local! { static GOT: RefCell<Vec<u64>> = const { RefCell::new(vec![]) }; }
+    /// Functions with the types that the driver gives them write down what they get. The upper half of a number of 32 bits is not theirs.
+    #[test]
+    fn arguments_without_a_register() {
+        let a = A { i: std::array::from_fn(|k| (k as u64 + 101) << 32 | (k as u64 + 1)), f: [0.; 16] };
+        macro_rules! check { ($($n:ident($($a:ident: $t:ty),*);)*) => { $({
+            #[allow(non_snake_case, clippy::too_many_arguments)] extern "C" fn $n($($a: $t),*) { GOT.set(vec![$($a as u64),*]); }
+            let n = stringify!($n);
+            unsafe { raw(&Entry { at: $n as *const () as usize, fl: floats(n), narrow: narrow(n), own: None }, &a); }
+            let mut i = a.i.into_iter();
+            assert_eq!(GOT.take(), [$(i.next().unwrap() as $t as u64),*], "{n}");
+        })* } }
+        check! {
+            glTexImage3D(t: u32, l: u32, i: u32, w: u32, h: u32, d: u32, b: u32, f: u32, y: u32, p: u64);
+            glTexSubImage3D(t: u32, l: u32, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32, f: u32, k: u32, p: u64);
+            glCompressedTexSubImage3D(t: u32, l: u32, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32, f: u32, n: u32, p: u64);
+            glBlitFramebuffer(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, m: u32, l: u32);
+            glCopyImageSubData(s: u32, t: u32, l: u32, x: u32, y: u32, z: u32, d: u32, u: u32, m: u32, p: u32, q: u32, r: u32, w: u32, h: u32, k: u32);
+        }
+    }
+}
