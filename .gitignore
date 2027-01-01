@@ -11,3 +11,5 @@ __pycache__/
 openjdk-classes-src.tar.gz
 
 .agents
+.openidea
+.DS_Store
