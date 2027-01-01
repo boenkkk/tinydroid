@@ -328,7 +328,7 @@ unsafe fn draw_bar(dc: H) {
     let old = SelectObject(dc, t.font);
     SetBkMode(dc, 1);
     let rate = if t.fps == 0 { tr!("Dynamic FPS").to_string() } else { format!("{} FPS", t.fps) };
-    for (i, n) in [tr!("Back"), tr!("Home"), tr!("Open APK"), if t.net { tr!("Network on") } else { tr!("Network off") }, &rate, if t.big { tr!("Window") } else { tr!("Full screen") }].iter().enumerate() {
+    for (i, n) in [tr!("Back"), tr!("Home"), tr!("Open APK"), if t.net { tr!("Network On") } else { tr!("Network Off") }, &rate, if t.big { tr!("Window") } else { tr!("Full screen") }].iter().enumerate() {
         let mut r = Rect { l: t.client.0 * PARTS[i] / 100, t: bar_top(), r: t.client.0 * PARTS[i + 1] / 100, b: t.client.1 };
         FillRect(dc, &r, if t.hover == i as i32 { lit } else { dark });
         SetTextColor(dc, if i == 3 && !t.net { DIM } else { LIGHT });

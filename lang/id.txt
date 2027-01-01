@@ -900,10 +900,10 @@ Kembali
 Home
 Beranda
 
-Network on
+Network On
 Jaringan nyala
 
-Network off
+Network Off
 Jaringan mati
 
 Dynamic FPS

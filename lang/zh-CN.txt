@@ -900,10 +900,10 @@ Back
 Home
 主屏幕
 
-Network on
+Network On
 网络已开启
 
-Network off
+Network Off
 网络已关闭
 
 Dynamic FPS

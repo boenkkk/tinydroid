@@ -7,6 +7,8 @@ final class Screen: NSView, NSWindowDelegate {
     var bitmap: NSBitmapImageRep?
     var readyForDrop = false
     var failures = 0
+    var netOn = true
+    weak var bar: NavBar?
     let shared: UnsafeMutableRawPointer? = {
         guard let path = ProcessInfo.processInfo.environment["TINYDROID_FRAME"] else { return nil }
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
@@ -123,7 +125,12 @@ final class Screen: NSView, NSWindowDelegate {
                     if op == 8 { self.dropAndReconnect(c); return }
                     if op == 9 { /* ping - ignore; server doesn't need pong from client */ self.readFrame(c, remain, opcode: curOp, body: curBody); return }
                     if fin {
-                        if curOp == 2 {
+                        if curOp == 1, let text = String(data: curBody, encoding: .utf8) {
+                            DispatchQueue.main.async {
+                                guard c === self.conn else { return }
+                                if text.hasPrefix("net ") { self.netOn = text.dropFirst(4) == "1"; self.bar?.needsDisplay = true }
+                            }
+                        } else if curOp == 2 {
                             let data = curBody
                             DispatchQueue.main.async {
                                 guard c === self.conn else { return }
@@ -234,7 +241,7 @@ final class Screen: NSView, NSWindowDelegate {
         if p.runModal() == .OK, let u = p.url { sendFile(path: u.path) }
     }
     @objc func toggleFullscreen() { NSApp.keyWindow?.toggleFullScreen(nil) }
-    @objc func toggleNet() { send("net") }
+    @objc func toggleNet() { netOn = !netOn; bar?.needsDisplay = true; send("net") }
     override func keyDown(with e: NSEvent) {
         if let k = [53:4,36:66,51:67,48:61,123:21,124:22,125:20,126:19][Int(e.keyCode)] { tap(k) }
         else if !e.modifierFlags.contains(.command), let text = e.characters { lastInput = text; send("x "+text) }
@@ -324,8 +331,10 @@ final class NavBar: NSView {
             let r = NSRect(x: CGFloat(i) * w + 4, y: 6, width: w - 8, height: bounds.height - 12)
             NSColor(calibratedRed: 0.22, green: 0.26, blue: 0.36, alpha: 1).setFill()
             NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6).fill()
-            let attrs: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 12, weight: .medium)]
-            let s = NSAttributedString(string: it.0, attributes: attrs)
+            let label = (i == 4) ? ((target?.netOn == true) ? "Network On" : "Network Off") : it.0
+            let color: NSColor = (i == 4 && target?.netOn != true) ? NSColor(white: 0.72, alpha: 1) : .white
+            let attrs: [NSAttributedString.Key: Any] = [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 12, weight: .medium)]
+            let s = NSAttributedString(string: label, attributes: attrs)
             let sz = s.size()
             s.draw(at: NSPoint(x: r.midX - sz.width/2, y: r.midY - sz.height/2))
         }
@@ -357,6 +366,7 @@ let barH: CGFloat = 44
 let bar = NavBar(frame: NSRect(x: 0, y: container.bounds.height - barH, width: container.bounds.width, height: barH))
 bar.autoresizingMask = [.width, .minYMargin]
 bar.target = screen
+screen.bar = bar
 screen.frame = NSRect(x: 0, y: 0, width: container.bounds.width, height: container.bounds.height - barH)
 screen.autoresizingMask = [.width, .height]
 container.addSubview(screen)
