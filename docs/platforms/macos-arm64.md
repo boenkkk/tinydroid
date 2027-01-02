@@ -1,8 +1,8 @@
 # macOS on Apple silicon (arm64)
 
-Status: **native window (phase 2, in progress) on top of phase-1 headless**. No release package exists yet.
+Status: **native window and downloadable DMG on arm64 macOS**, on top of the phase-1 headless port.
 
-Current state on arm64 macOS: `cargo build --profile quick -p tinydroid` passes. With the system image, home boots headlessly (`--script "wait 5000"` exits 0). Interactive mode opens a native macOS window (Cocoa `NSWindow`/`NSView`) via a Swift helper (`tools/TinyDroidWindow.swift`) that the host spawns and connects to the internal front over localhost WebSocket (ephemeral port). The `--serve` CLI option is removed on macOS; Linux keeps `--serve`/browser. Full-GC corruption from Darwin `MADV_DONTNEED` leaving dirty anonymous pages intact is fixed by remapping those ranges with `MAP_FIXED` to zero them.
+Current state on arm64 macOS: `cargo build --profile quick -p tinydroid` passes. With the system image, home boots headlessly (`--script "wait 5000"` exits 0). Interactive mode opens a native macOS window through `host/src/mac/screen.rs` and the AppKit helper `tools/TinyDroidWindow.swift`: the host spawns the helper, shares a 16 MiB frame mapping, and carries input, audio and the menu over a local socket. `--serve 8080 --net` still opens the screen as a page in the browser. `.github/workflows/macos.yml` builds the arm64 program and helper and packages them with the image as `Tinydroid.app` in a `.dmg`. Full-GC corruption from Darwin `MADV_DONTNEED` leaving dirty anonymous pages intact is fixed by remapping those ranges with `MAP_FIXED` to zero them.
 
 **Soft mapping layer for the 16K vs 4K page mismatch.** macOS pages are 16 KiB; guest Linux is 4 KiB, so host `mmap`/`mprotect`/`munmap` need 16K-aligned addresses and a fixed 4K-aligned guest mapping fails with `EINVAL` (`reserve: 22`, previously broke `System.loadLibrary` entirely). `host/src/unix/fs.rs` now maps guest memory as anonymous RW host pages rounded to 16K (arena mapped RW, not PROT_NONE). Guest protections are only recorded in `MAPS` — no host `mprotect`, so a guest `PROT_NONE` page does not fault (no SIGSEGV/null-deref handling yet on non-x86_64/macOS). File mmap (`Fs::map`) is filled via `pread` copy into anonymous memory; `munmap`/`leave`/`wipe` free whole 16K pages and memset the 4K edges. `move_to` returns `Err(38)` (core uses fallback copy). `MAP_SHARED` writeback is deferred (Phase 1 caveat).
 
@@ -57,7 +57,7 @@ Tinydroid today builds for Linux x86-64, Windows x86-64 and the browser
 
 1. **Spike/headless** (done): build on arm64 macOS, interpreter only, headless script mode, minimal host unix layer.
 2. **Usable headless** (done): file access, sockets (kqueue), single instance. (GL/CoreAudio/native window not part of this phase.)
-3. **Native app** (in progress): Cocoa `NSWindow`/`NSView` via Swift helper (`tools/TinyDroidWindow.swift`), input, basic clipboard, file drop (macOS -> VM). `--serve` removed from macOS CLI. VM -> macOS drag and audio still pending. Packaging/signing pending.
+3. **Native app** (available): Cocoa `NSWindow`/`NSView` via Swift helper (`tools/TinyDroidWindow.swift`), input, clipboard, file drop (macOS -> VM), menu, sound and gamepad. `--serve` remains available. Packaging as an ad-hoc signed `.app` inside a `.dmg` is built by `.github/workflows/macos.yml`.
 4. **Speed**: ARM64 backends for `a64/jit` and `dj`, or native execution of
    guest ARM64 code. Separate project, not required for the first builds.
 
@@ -79,7 +79,7 @@ host layer is in place. A smoke test is:
     cargo build --profile quick -p tinydroid
     target/quick/tinydroid --data /tmp/td   # native window on macOS
 
-Then open http://localhost:8080 and load an APK.
+The AppKit window opens by itself; `--serve 8080 --net` opens the browser front instead.
 
 ## Caveats (macOS)
 
@@ -89,7 +89,7 @@ Then open http://localhost:8080 and load an APK.
 - `MAP_SHARED` writeback is deferred (file mmap via `pread` copy); no `HostFs::msync` yet.
 - `move_to` returns `Err(38)` on macOS (core falls back to copy).
 - Cold page packing is off (`prepare() -> None`); memory use is higher.
-- GL/GLES, audio, and native windows are not ported; use `--serve` only. JIT remains x86-64-only.
+- Audio and native windows are available; GL/GLES uses ANGLE or Apple's OpenGL, and JIT remains x86-64-only.
 
 ## Plan: macOS native UI (Scope dan Acceptance)
 
@@ -98,7 +98,7 @@ Then open http://localhost:8080 and load an APK.
 1. **Port front ke macOS** — modul baru (kandidat `host/src/unix/window_mac.rs`): `nsWindow`, `nsView` (drawRect, event), input (mouse/touch) ke VM. FFI via `extern "C"` raw ke Cocoa (sesuai gaya repo, tanpa crate objc2).
 2. **Clipboard** — `NSPasteboard` untuk copy/paste antara macOS dan VM.
 3. **Drag-and-drop** — `NSDraggingSource`/`NSDraggingDestination` untuk file antara macOS dan VM.
-4. **Hapus `--serve`/browser front** di macOS; opsi `--serve` dihapus dari CLI (macOS).
+4. **Packaging/CI** — `Tinydroid.app` + `.dmg` with bundled image, icon and ad-hoc signing (`.github/workflows/macos.yml`).
 5. **Update docs** — `.agents/macos-arm64-port.md`, `docs/platforms/macos-arm64.md` (status phase, caveats).
 6. **Validasi** — build, smoke (jendela muncul, tampil screen, input, clipboard, DnD), suite window tests.
 
@@ -111,6 +111,6 @@ Then open http://localhost:8080 and load an APK.
 ### Acceptance criteria
 
 - [ ] `cargo build --profile quick -p tinydroid` lolos di macOS arm64.
-- [ ] `--serve` tidak ada (opsi dihapus, path serve/browser dihapus dari macOS).
+- [ ] `.dmg` berisi `Tinydroid.app` yang bisa dipasang dan dijalankan tanpa build lokal.
 - [ ] Jendela macOS (nsWindow/nsView) muncul, menampilkan screen VM, input tampil, clipboard dan drag-and-drop bekerja.
 - [ ] Suite window tests lulus atau disesuaikan; suite tetap 188 ok / 6 known (tidak lebih).

@@ -130,8 +130,15 @@ jobs:
       # (the tests with an image need tools that are only for Linux to make their apps)
       - run: cargo build --locked --profile quick -p tinydroid
       - run: cargo test --locked --profile quick -p tinydroid-core -p tinydroid
-      - if: matrix.on == 'macos-15-intel'
-        run: xcrun swiftc -O tools/IntelWindow.swift -o target/TinyDroidWindow && target/TinyDroidWindow --test
+      - run: xcrun swiftc -O tools/TinyDroidWindow.swift -o target/TinyDroidWindow && target/TinyDroidWindow --test
+      - run: TINYDROID_WINDOW=$PWD/target/TinyDroidWindow cargo test --locked --profile quick -p tinydroid a_window_opens -- --ignored
+      # ANGLE from its source, once for each version of the script, and a picture that the graphics card draws with it
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: angle, key: "angle-${{ runner.arch }}-${{ hashFiles('tools/angle.py') }}" }
+      - run: "[ -f angle/libEGL.dylib ] || python3 -B tools/angle.py $(uname -m) angle; rm -rf target/angle; shasum -a 256 angle/*.dylib"
+      # (the graphics card of GitHub's Intel Macs is of the first family, and ANGLE wants the second)
+      - if: matrix.on == 'macos-15'
+        run: TINYDROID_ANGLE_DIR=$PWD/angle cargo test --locked --profile quick -p tinydroid angle_metal -- --ignored --nocapture
       - if: github.event_name == 'push' && !cancelled()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

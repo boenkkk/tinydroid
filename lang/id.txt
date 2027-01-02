@@ -206,6 +206,15 @@ Untuk semua aplikasi. Drivernya sendiri bisa memakai ratusan MB RAM.
 Uses the least RAM. Choose this if a game looks wrong.
 Paling hemat RAM. Pilih ini kalau gambar sebuah game rusak.
 
+Driver of the graphics card
+Driver kartu grafis
+
+Usually needs less RAM.
+Biasanya butuh RAM lebih sedikit.
+
+Choose this if a game looks wrong or doesn't start.
+Pilih ini kalau gambar sebuah game rusak atau gamenya tidak mau terbuka.
+
 Straight to the window
 Langsung ke jendela
 
@@ -869,8 +878,11 @@ Halaman web tidak bisa ditampilkan di sini
 This computer has no Chrome or Chromium
 Komputer ini tidak punya Chrome atau Chromium
 
-Full screen. F11 brings the window back, Esc is still the back button. The other buttons appear when the mouse touches the bottom edge.
-Layar penuh. F11 mengembalikan jendela, Esc tetap tombol kembali. Tombol lain muncul kalau tetikus menyentuh tepi bawah.
+Full screen. {0} brings the window back, Esc is still the back button.
+Layar penuh. {0} mengembalikan jendela, Esc tetap tombol kembali.
+
+The other buttons appear when the mouse touches the bottom edge.
+Tombol lain muncul kalau tetikus menyentuh tepi bawah.
 
 The next time you open this game, its picture will be sharper.
 Mulai kali berikutnya game ini dibuka, gambarnya lebih tajam.
@@ -930,6 +942,25 @@ Kembali
 Home
 Beranda
 
+# The menu of the window on a Mac
+
+Exit full screen
+Kembali ke jendela
+
+File
+Berkas
+
+Paste
+Tempel
+
+Hide Tinydroid
+Sembunyikan Tinydroid
+
+Quit Tinydroid
+Keluar dari Tinydroid
+
+Choose an APK to install. Other files go to Downloads.
+Pilih APK yang mau dipasang. Berkas lain masuk ke Unduhan.
 
 # (in the title of the window)
 game mode

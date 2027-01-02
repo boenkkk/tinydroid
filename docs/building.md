@@ -36,22 +36,22 @@ Google has `aapt2` and `zipalign`, which build our own apps, only for x86-64. Th
 
 ## On macOS
 
-On Apple silicon and Intel Macs, Rust and the command line tools of Xcode are enough for the program itself. The steps above that make `image/` and our apps are for Linux: do them there, or in a container, and take the folder `image` along. Then
+On Apple silicon and Intel Macs, Rust and the command line tools of Xcode are enough for both programs. The steps above that make `image/` and our apps are for Linux: do them there, or in a container, and take the folder `image` along. Then
 
     cargo build --release -p tinydroid
-    ./target/release/tinydroid --serve 8080 --net --sys image
-
-For optional GPU rendering, set `TINYDROID_ANGLE_DIR` to the absolute directory containing the matching macOS builds of `libEGL.dylib` and `libGLESv2.dylib` from ANGLE. Use libraries you trust. Add `--gl gpu` to request OpenGL ES through Metal. Without the libraries the CPU draws the picture.
-
-For an AppKit window on Intel Macs, build the release binary above, put the Android image in `image/` at the repository root, and run these commands from that root with port 8080 free.
-
-    xcrun swiftc -O tools/IntelWindow.swift -o target/release/TinyDroidWindow
+    xcrun swiftc -O tools/TinyDroidWindow.swift -o target/release/TinyDroidWindow
     target/release/TinyDroidWindow --test
-    tools/appkit.sh --size 540x960 --no-stats
+    ./target/release/tinydroid --net --sys image --data storage
 
-The launcher uses `storage/` for app data. It shares pixels with the window through a private 16 MiB mapping and uses a loopback WebSocket for input, audio and frame notifications. Close the window to stop the server. Press Escape to go back, Command-1 for Home and Command-T to rotate. "Open APK" on the home screen asks for a file, and files can be dropped on the window, with one app at most: an app is installed and opens, anything else goes to the Download folder of the device.
+For games, the graphics card draws through ANGLE, which turns OpenGL ES into Metal. This builds it from its source and puts it beside the program (`x86_64` on an Intel Mac):
 
-Only one viewer is connected at a time, and an open page of `--serve` takes the connection from the window. Close the page, then press Command-R in the window to connect it again.
+    python3 tools/angle.py arm64 target/release
+
+With Xcode, the shaders of ANGLE itself are translated here. Its command line tools alone are enough, too: then ANGLE translates them whenever it starts. Nothing that somebody else has compiled is downloaded: the source comes from the project itself, at a commit that is written down in the script. `TINYDROID_ANGLE_DIR` names another folder with `libEGL.dylib` and `libGLESv2.dylib`. `--gl gpu` uses the graphics card for every app. Without the libraries, or with a graphics card that is not of the second GPU family for Macs or newer (`MTLGPUFamily.mac2`), the OpenGL of macOS itself draws. Settings or `--gl apple` choose that one, too.
+
+`TinyDroidWindow` is the AppKit window and must sit beside `tinydroid`, or `TINYDROID_WINDOW` names its path. The device draws into a private 16 MiB mapping that both have open; a local socket carries input, audio, frame notices and the menu. Nothing is drawn while the window is minimised or hidden. Close the window to end the device. The keys of the menu are in [usage.md](usage.md). "Open APK" on the home screen asks for a file, and files can be dropped on the window, with one app at most: an app is installed and opens, anything else goes to the Download folder of the device. `--serve 8080 --net` still opens the screen as a page in the browser.
+
+Where nobody writes text, letters and digits are keys that an app sees for as long as they are held, and Ctrl+Shift+F9 opens the keys of a game.
 
 What is different there, and why, is in [architecture.md](architecture.md#macos). `cargo test -p tinydroid-core -p tinydroid` works, and so do `tests/suite.sh` and most of the other scripts if GNU's `realpath`, `stat`, `sed` and `cp` come first in the path.
 

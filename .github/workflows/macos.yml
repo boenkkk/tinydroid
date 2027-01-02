@@ -102,37 +102,14 @@ jobs:
           cp target/aarch64-apple-darwin/release/tinydroid "$APP/Contents/MacOS/tinydroid"
           cp target/aarch64-apple-darwin/release/TinyDroidWindow "$APP/Contents/MacOS/TinyDroidWindow"
 
-          # Launcher: start server + AppKit window. --net needed for APK API calls.
+          # Launcher: tinydroid itself spawns the AppKit window beside it (host/src/mac/screen.rs).
           cat > "$APP/Contents/MacOS/launch" <<'LAUNCH'
           #!/bin/bash
           set -eu
           DIR="$(cd "$(dirname "$0")" && pwd)"
           DATA="$HOME/Library/Application Support/Tinydroid"
           mkdir -p "$DATA"
-          # CLI/serve passthrough
-          if [ "${1:-}" = "--serve" ] || [ "${1:-}" = "--console" ] || [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-            exec "$DIR/tinydroid" --sys "$DIR/../Resources/image" --data "$DATA/storage" "$@"
-          fi
-
-          umask 077
-          FRAME=$(mktemp "${TMPDIR:-/tmp}/tinydroid.XXXXXXXX")
-          mkfile -n 16m "$FRAME"
-          export TINYDROID_FRAME="$FRAME"
-          cleanup() { kill "$server" 2>/dev/null || true; rm -f "$FRAME"; }
-          trap cleanup EXIT
-
-          "$DIR/tinydroid" --sys "$DIR/../Resources/image" --data "$DATA/storage" --serve 8080 --net "$@" &
-          server=$!
-          for i in $(seq 1 120); do
-            kill -0 "$server" 2>/dev/null || exit 1
-            if curl -fs --max-time 1 http://127.0.0.1:8080/ 2>/dev/null | grep -qi tinydroid; then
-              "$DIR/TinyDroidWindow"
-              exit 0
-            fi
-            sleep 0.25
-          done
-          echo "TinyDroid did not start on port 8080." >&2
-          exit 1
+          exec "$DIR/tinydroid" --sys "$DIR/../Resources/image" --data "$DATA/storage" "$@"
           LAUNCH
           chmod +x "$APP/Contents/MacOS/launch" "$APP/Contents/MacOS/tinydroid" "$APP/Contents/MacOS/TinyDroidWindow"
 

@@ -44,7 +44,7 @@ Versions after 0.11.5 have a window: run `./tinydroid`, and it opens with the ho
 
 The window speaks X11 by itself and needs no toolkit. On a desktop with Wayland it runs through Xwayland, which nearly all of them have. Sound goes through ALSA, which PipeWire and PulseAudio answer as well. The choice of a file and the question before an app opens your browser need `zenity` or `kdialog`. Input methods for Chinese, Japanese and Korean do not work in it yet; they do in the page.
 
-On macOS there is no window. There, on a computer without a display, with 0.11.5 and older versions, or if you prefer it, the screen is a page that only this computer can open:
+On macOS the same window opens when `TinyDroidWindow` sits beside the program (see [building.md](building.md#on-macos)). On a computer without a display, with 0.11.5 and older versions, or if you prefer it, the screen is a page that only this computer can open:
 
     ./tinydroid --serve 8080                          # the screen is at http://localhost:8080
     ./tinydroid --serve 8080 --net                    # apps may use the network
@@ -113,7 +113,7 @@ The port is open to this computer only, and it does not ask for a key. The shell
 | `--console` | a shell of the device in this terminal |
 | `--fps N` | frame rate for this run |
 | `--game`, `--no-game` | game mode for everything, or for nothing |
-| `--gl gpu`, `cpu`, `auto` | who draws OpenGL |
+| `--gl gpu`, `cpu`, `auto` | who draws OpenGL; on a Mac also `angle` or `apple`, the graphics card with one of its two drivers |
 | `--landscape` | hold the device lying, for apps that do not mind |
 | `--tv` | a television instead of a phone: 1920x1080 unless `--size` says something else, a remote control (the arrow keys, Enter and Esc) instead of fingers, and the page that an app has for televisions |
 | `--size WxH`, `--dpi N` | another screen, for example `--size 1080x1920 --dpi 480` |
@@ -162,10 +162,11 @@ The device turns when an app asks for it. Rotation and full screen are remembere
 | Esc, right mouse button | Back |
 | Arrows, Enter | on the home screen: go to an app and open it; hold Enter for its menu |
 | Wheel | scroll |
+| Pinch, rotate on a Mac trackpad | zoom and rotate in an app, as two fingers |
 
-The keyboard types into the text field that has the focus. If there is none, apps get the keys themselves, which games use (arrows, WASD, Space, Enter).
+The keyboard types into the text field that has the focus. Input methods such as those for Chinese, Japanese and Korean work there on Windows, on a Mac and in the page, and a Mac shows the accents of a letter that is held. If there is no text field, apps get the keys themselves, which games use (arrows, WASD, Space, Enter). On a Mac, the menu has Back (Command-[), Home (Command-1), Open APK (Command-O), Quick settings (Command-comma), Rotate screen (Command-R), Full screen (Control-Command-F) and Paste (Command-V).
 
-**Gamepad.** On Windows, use an XInput controller in the native window, for example an Xbox controller. In a browser, click the screen and press and release a button on a standard controller. Open the game, let go of the controls and press Ctrl+Shift+F9. Press a button instead of a key. A○ is the bottom face button. For a stick, move the left stick or press the directional pad, let go, click "Stick" and choose its center. The stick acts as four directions, including pairs for diagonals. One controller works at a time. The app gets the touches or keys you chose. After leaving the window or connecting a controller, release all buttons and triggers and center the stick before playing again. On Windows it can take a few seconds to find a new controller.
+**Gamepad.** On Windows, use an XInput controller in the native window, for example an Xbox controller. On a Mac, use any controller that macOS knows, in the window. In a browser, click the screen and press and release a button on a standard controller. Open the game, let go of the controls and press Ctrl+Shift+F9. Press a button instead of a key. A○ is the bottom face button. For a stick, move the left stick or press the directional pad, let go, click "Stick" and choose its center. The stick acts as four directions, including pairs for diagonals. One controller works at a time. The app gets the touches or keys you chose. After leaving the window or connecting a controller, release all buttons and triggers and center the stick before playing again. On Windows it can take a few seconds to find a new controller.
 
 **Keys for games that are made for fingers.** Open the game and press Ctrl+Shift+F9. A layer opens above it. Press a key, then click the place that it is to touch, or drag for a swipe. "Stick" makes a stick out of W, A, S and D or four other keys, and "Another key" makes one key into another, for example J into Enter. A click on a circle deletes it. "Done" or Ctrl+Shift+F9 closes the layer, and from then on the keys work whenever this app is open. A finger stays down as long as its key does, and several keys are several fingers. While a text field has the focus every key is what it is, and Esc is always the back button. Settings → "Keys for games" lists the apps that have such keys. There you can switch them off, copy them to another app and delete them. A place is a part of the width and height of the screen, so copied keys fit an app that has its buttons at the same places and is held the same way. In a browser the keys for this are letters, digits, the arrows, Space, Enter, Tab, Backspace, Delete, Home, End, Shift and the left Ctrl. Ctrl together with another key belongs to the browser there: Ctrl+W closes the tab. One press is one touch: there is no turbo, no repeating and no recording, because that would be an auto clicker, and Tinydroid does not help bots.
 
@@ -174,6 +175,8 @@ The keyboard types into the text field that has the focus. If there is none, app
 Game mode removes the limit on memory, packs nothing, uses all cores for drawing and keeps 60 frames per second. It turns itself on for apps that declare themselves as games, that use a known engine (Unity, Cocos, Godot, libGDX, SDL and others) or that draw the whole screen with OpenGL, and it ends with the game. Settings, `--game` and `--no-game`, or `game on|off|auto` in the console override it.
 
 In game mode OpenGL is drawn by the graphics card, if its driver supports OpenGL 4.3 or OpenGL ES 3. Everything else uses a renderer of our own on the processor, because loading a driver can take hundreds of megabytes. Settings, `--gl`, or `gl gpu|cpu|auto` in the console override that. If a driver takes Tinydroid down, the next start uses the processor.
+
+A Mac has two drivers for the graphics card: ANGLE, which draws with Metal, and Apple's OpenGL. ANGLE is used if it is there. If a game looks wrong or does not start, choose the other one in Settings, or with `--gl apple`. It counts for apps that start after that.
 
 From its second start on, a game that the graphics card draws has as many pixels as its window shows, up to 1920x1080. If the card cannot keep up with that for half a minute, the game gets fewer the next time.
 
